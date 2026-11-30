@@ -33,4 +33,4 @@ For command-line use, pass --game PATH, --build-dir PATH, --fullscreen or
 --windowed, --prepare-only, or --check. Run Play Saros.exe --help for details.
 
 Source and build instructions for this version:
-github.com/ArcaneSgtPepper/Saros-Recomp/tree/v0.4.0-rc1/windows/experiments/renderer-nov30
+github.com/portingpete/Saros-Recomp/tree/v0.4.0-rc2/windows/experiments/renderer-nov30
