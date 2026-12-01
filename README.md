@@ -12,7 +12,7 @@ The benchmark runner reads the last published average from GitHub and checks the
 
 ## Play on Windows
 
-1. Extract the entire [Windows release candidate](https://github.com/ArcaneSgtPepper/Saros-Recomp/releases/download/v0.4.0-rc1/Saros-Windows.zip). For the fastest setup, use the same NTFS drive as your game.
+1. Extract the entire [Windows release candidate](https://github.com/portingpete/Saros-Recomp/releases/download/v0.4.0-rc2/Saros-Windows.zip). For the fastest setup, use the same NTFS drive as your game.
 2. Open **Play Saros.exe**. Choose the folder containing `eboot.bin` or select your `.zar` archive. Use your decrypted PPSA07631 version 01.000.000. Dragging game files onto the launcher preselects them.
 3. Choose **Performance**, **Fast**, **Fast · reduced detail**, or **Classic**, then click **Play**. At 720p the launcher selects Classic. Hold **Enter** on the first two welcome screens and use **WASD** to move.
 
