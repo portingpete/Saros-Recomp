@@ -18,7 +18,13 @@ Play Saros.exe --game "E:\Games\Saros.zar" --fullscreen
 
 On a single NTFS volume, the launcher hard-links large content files. On different volumes the default folder setup copies them. Use `--in-place` to link the original files, including across volumes. Cross-volume links require Windows Developer Mode or the symbolic-link privilege. The launcher writes the generated Windows images, project descriptor (if missing), command line, profile overlays and saves into its workspace.
 
-Edit `display.ini` beside **Play Saros.exe** to choose `1440p120` or `720p60`, and `windowed` or `borderless`. The latter uses the current Windows desktop mode. Changing the preset rebuilds the title and the two overlays. The lower preset requests a 1280 × 720 game output, 60 Hz guest vblank and a 60 FPS cap. In the same file, set `aim = controller` to stop automatic mouse capture from overriding the physical right stick. Command-line options override these settings for one launch.
+### PC settings and controls
+
+Open **PC Settings** from the pause menu or press **F2**. **Controls** accepts keys and mouse buttons for individual actions and supports alternate bindings. Bindings and sensitivity change during play. Mouse look sends relative movement directly to the game camera. Keyboard actions use the controller action mapping. The game builds button prompts from the first binding at the next launch using the player's own UI font. Choose **Controller** in the launcher for the original prompts and both sticks. **Pause > Settings > Audio** has separate master, music, sound-effects and dialogue levels. **Exit to Desktop** closes the game from the pause menu.
+
+Borderless uses the Windows desktop resolution. Exclusive fullscreen requests the selected resolution and refresh rate through SDL. An unavailable exclusive mode falls back to the desktop. Windowed uses the selected client size. Presets include 1280 x 720, 1920 x 1080, 2560 x 1440, 2560 x 1080, 3440 x 1440, 3840 x 2160 and desktop resolution. The pause panel can save a resolution and display mode for the next launch. High frame limits and uncapped mode take full effect on restart. Uncapped removes the game FPS limit and runs the guest display clock at 360 Hz. Frame generation stays off.
+
+Graphics options cover gameplay FOV, anti-aliasing, scene texture filtering, anisotropy, shadows, ambient occlusion and post-processing. Nearest, bilinear and trilinear change world and character texture groups. Original preserves authored filtering. The vignette option lowers tonemapper quality and can also affect grain and dithering. The panel marks settings that require restarting. Display choices live in `display.ini`, PC settings in `settings.ini`, and bindings in the installation's `play/anyps5-input.ini`.
 
 ### Gameplay profiles
 
@@ -26,8 +32,8 @@ Edit `display.ini` beside **Play Saros.exe** to choose `1440p120` or `720p60`, a
 | --- | --- |
 | Performance | Default at 1440p. Native FXAA, ray tracing disabled and standard performance detail. |
 | Fast | Adds the transient render-target refresh optimization at the same detail settings. |
-| Fast � reduced detail | Adds coarser Nanite geometry and lower scene detail. |
-| Classic | Uses the earlier renderer and display profile. Available at both resolutions and selected automatically at 720p. |
+| Fast · reduced detail | Adds coarser Nanite geometry and lower scene detail. |
+| Classic | Uses the earlier renderer and display profile. Available at all resolutions and selected automatically at 720p. |
 
 Switching profiles within one installation keeps the saves. Each renderer builds its shader cache during play. The CLI accepts `--profile auto|performance|fast|reduced-detail|classic`. [Native movement measurements](../experiments/renderer-nov30/README.md)
 
@@ -43,7 +49,7 @@ The launcher also recognizes the reconstructed hash reported in issue #4 (`36f8d
 
 ## Building a kit
 
-The packaging script accepts a manifest with flat host library filenames and their SHA-256 digests under `files`, a digest under `relinker_sha256`, and optional per-game launch variables under `environment`. Use the host and renderer notices for the particular binaries being assembled. Corresponding-source archives and their build instructions belong alongside the release. Pass the rebuilt November 30 renderer with `--performance-renderer`. For the corrected relinker use `"guest_framing": "late-frame-pointer"` in the JSON manifest and supply the new `relinker_sha256`. [Release-candidate source and build notes](../experiments/renderer-nov30/README.md) The v0.1.0 release contains the original developer kit.
+The packaging script accepts a manifest with flat host library filenames and their SHA-256 digests under `files`, a digest under `relinker_sha256`, and optional per-game launch variables under `environment`. Use the host and renderer notices for the particular binaries being assembled. Corresponding-source archives and their build instructions belong alongside the release. Pass the rebuilt November 30 renderer with `--performance-renderer`. Apply [the PC VideoOut patch](pc-videoout.patch) inside the November 30 host VideoOut source directory before running its existing build. Use the resulting module and its SHA-256 in the kit manifest. For the corrected relinker use `"guest_framing": "late-frame-pointer"` in the JSON manifest and supply the new `relinker_sha256`. [Release-candidate source and build notes](../experiments/renderer-nov30/README.md) The v0.1.0 release contains the original developer kit.
 
 The assembler checks the pinned Python, pywin32 and repak archives and the original LF-encoded unwrap script before extraction. Pass `--xiso release_1.6.0_win-x64.zip` to include the verified mount helper and its license. The assembler compiles the Windows entry point with MinGW and checks imports using the embedded interpreter.
 

@@ -1,0 +1,669 @@
+diff --git a/commands.json b/commands.json
+index 007c3d8..6b75b0c 100644
+--- a/commands.json
++++ b/commands.json
+@@ -507,6 +507,32 @@
+         "{src}/core/libs/prx/libc/include/HostStandardStreams.hpp",
+         "-fzero-init-padding-bits=all"
+       ]
++    },
++    {
++      "source": "core/libs/prx/libSceVideoOut/src/GameUi.cpp",
++      "object": "GameUi.cpp.obj",
++      "flags": [
++        "-DANYPS5_KYTY=1",
++        "-DAPS5_ENABLE_TIMING_LOG=0",
++        "-DlibSceVideoOut_EXPORTS",
++        "-I{src}/core/libs",
++        "-I{src}/3rdparty/SDL2/include",
++        "-I{src}/3rdparty/Vulkan-Headers/include",
++        "-I{sdk}/core/libs/prx/libSceAgcDriver/generated",
++        "-I{sdk}/core/libs/prx/libc/run_report_generated",
++        "-I{src}/core/Decoder/Png/include",
++        "-I{sdk}/3rdparty/SDL2/include",
++        "-I{sdk}/3rdparty/SDL2/include/SDL2",
++        "-I{sdk}/3rdparty/SDL2/include-config-release/SDL2",
++        "-O3",
++        "-DNDEBUG",
++        "-std=c++20",
++        "-mno-red-zone",
++        "-fno-asynchronous-unwind-tables",
++        "-include",
++        "{src}/core/libs/prx/libc/include/HostStandardStreams.hpp",
++        "-fzero-init-padding-bits=all"
++      ]
+     }
+   ],
+   "link": [
+@@ -530,6 +556,7 @@
+     "DisplayWindow.cpp.obj",
+     "HostFullscreen.cpp.obj",
+     "PadInput.cpp.obj",
++    "GameUi.cpp.obj",
+     "PadStatusSdl.cpp.obj",
+     "Telemetry.cpp.obj",
+     "MouseInput.cpp.obj",
+diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
+new file mode 100644
+index 0000000..acb59c8
+--- /dev/null
++++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
+@@ -0,0 +1,16 @@
++#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
++#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
++
++#include <cstdint>
++
++namespace GameUi {
++
++void Pad(std::uint32_t buttons);
++void UpdateCamera(void* world, bool gameplay);
++bool MouseDelta(double dx, double dy);
++void ClearMouseDelta();
++void Activate(bool pointer);
++
++}
++
++#endif
+diff --git a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+index ccfb26a..8690c9f 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+@@ -126,13 +126,18 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
+         request.w = 2560;
+         request.h = 1440;
+         request.refresh_rate = 120;
++        if (const char* size = std::getenv("APS5_OUTPUT_RESOLUTION")) {
++            int w = 0, h = 0;
++            if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { request.w = w; request.h = h; }
++        }
++        if (const char* hz = std::getenv("SAROS_DISPLAY_HZ")) request.refresh_rate = std::atoi(hz);
+         SDL_DisplayMode supported{};
+         if (SDL_GetClosestDisplayMode(displayIndex, &request, &supported) &&
+-            supported.w == request.w && supported.h == request.h && supported.refresh_rate == request.refresh_rate &&
++            supported.w == request.w && supported.h == request.h && (!request.refresh_rate || supported.refresh_rate == request.refresh_rate) &&
+             SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
+             fullscreenFlag = SDL_WINDOW_FULLSCREEN;
+         } else {
+-            std::fprintf(stderr, "[saros-display] exclusive 2560x1440@120 unavailable, using borderless desktop\n");
++            std::fprintf(stderr, "[saros-display] requested exclusive mode unavailable, using borderless desktop\n");
+             SDL_SetWindowDisplayMode(window, nullptr);
+             require(SDL_SetWindowFullscreen(window, fullscreenFlag) == 0, SDL_GetError());
+         }
+diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
+new file mode 100644
+index 0000000..af42178
+--- /dev/null
++++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
+@@ -0,0 +1,384 @@
++#include "prx/libSceVideoOut/include/GameUi.hpp"
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++#include "VerifiedGuestSignatures.hpp"
++#include <mutex>
++#include <array>
++#include <chrono>
++#include <utility>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++
++#include "SDL_events.h"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++namespace {
++
++constexpr std::uintptr_t NameBlocks = 0x924c750;
++constexpr std::uintptr_t ObjectArray = 0x92a0b10;
++constexpr std::uintptr_t ProcessEventCode = 0x453462;
++constexpr std::uintptr_t SystemMenuVtable = 0x839f598;
++constexpr std::uintptr_t SystemMenuConstruct = 0x63dcac2;
++constexpr std::uintptr_t SystemMenuDestruct = 0x63dd4be;
++constexpr std::size_t SlotProcessEvent = 80;
++constexpr std::size_t SlotConstruct = 121;
++constexpr std::size_t SlotDestruct = 122;
++constexpr std::size_t ScreenButtons = 0x438;
++constexpr std::size_t ScreenResume = 0x440;
++constexpr std::size_t ButtonText = 0x408;
++constexpr std::size_t ButtonTitle = 0x448;
++constexpr std::size_t ButtonFocused = 0x464;
++constexpr std::uint32_t PadCross = 0x4000;
++
++struct Object {
++    void** vtable;
++    std::uint32_t flags;
++    std::uint32_t index;
++    Object* type;
++    std::uint32_t name;
++    std::uint32_t number;
++    Object* outer;
++};
++
++struct Item {
++    Object* object;
++    std::int32_t flags;
++    std::int32_t cluster;
++    std::int32_t serial;
++    std::int32_t reserved;
++};
++
++struct Chunks {
++    Item** objects;
++    Item* preallocated;
++    std::int32_t maximum;
++    std::int32_t count;
++    std::int32_t maximumChunks;
++    std::int32_t chunks;
++};
++
++struct String {
++    const char16_t* data;
++    std::int32_t count;
++    std::int32_t capacity;
++};
++
++struct Text {
++    void* data;
++    std::uint64_t flags;
++};
++
++using Method = void APS5_VABI (*)(Object*);
++using Dispatch = void APS5_VABI (*)(Object*, Object*, void*);
++
++Method originalConstruct = nullptr;
++Method originalDestruct = nullptr;
++Object* functionCreate = nullptr;
++Object* functionAddChild = nullptr;
++Object* functionSetText = nullptr;
++Object* functionToText = nullptr;
++Object* widgetLibrary = nullptr;
++Object* textLibrary = nullptr;
++std::mutex buttonsMutex;
++Object* quitButton = nullptr;
++Object* settingsButton = nullptr;
++Object* isHovered = nullptr;
++std::atomic<bool> installed{false};
++std::atomic<bool> attempted{false};
++
++std::uint32_t lastButtons = 0;
++
++bool Readable(std::uintptr_t address, std::size_t size) {
++    MEMORY_BASIC_INFORMATION info{};
++    if (address < 0x10000 || VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info)) return false;
++    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
++    return address + size <= reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
++}
++
++bool NameIs(const Object* object, std::string_view wanted) {
++    const auto* blocks = reinterpret_cast<const std::uint8_t* const*>(NameBlocks);
++    const std::uint8_t* block = blocks[object->name >> 16];
++    if (block == nullptr) return false;
++    const std::uint8_t* entry = block + static_cast<std::size_t>(object->name & 0xffffu) * 2;
++    std::uint16_t header = 0;
++    std::memcpy(&header, entry, sizeof(header));
++    if ((header & 1u) != 0 || static_cast<std::size_t>(header >> 6) != wanted.size()) return false;
++    return std::memcmp(entry + 2, wanted.data(), wanted.size()) == 0;
++}
++
++Object* Find(std::string_view name, std::string_view outer, std::string_view type) {
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    for (std::int32_t i = 0; i < array->count; ++i) {
++        Object* object = array->objects[i / 65536][i % 65536].object;
++        if (object == nullptr || object->type == nullptr || !NameIs(object, name) || !NameIs(object->type, type)) continue;
++        if (outer.empty() || (object->outer != nullptr && NameIs(object->outer, outer))) return object;
++    }
++    return nullptr;
++}
++
++void Call(Object* object, Object* function, void* parameters) {
++    reinterpret_cast<Dispatch>(object->vtable[SlotProcessEvent])(object, function, parameters);
++}
++
++bool Resolve() {
++    if (functionCreate != nullptr) return true;
++    Object* create = Find("Create", "WidgetBlueprintLibrary", "Function");
++    Object* addChild = Find("AddChild", "PanelWidget", "Function");
++    Object* setText = Find("SetText", "TextBlock", "Function");
++    Object* toText = Find("Conv_StringToText", "KismetTextLibrary", "Function");
++    widgetLibrary = Find("Default__WidgetBlueprintLibrary", "", "WidgetBlueprintLibrary");
++    textLibrary = Find("Default__KismetTextLibrary", "", "KismetTextLibrary");
++    if (create == nullptr || addChild == nullptr || setText == nullptr || toText == nullptr || widgetLibrary == nullptr || textLibrary == nullptr) {
++        std::fprintf(stderr, "[game-ui] engine functions not found: %p %p %p %p %p %p\n", static_cast<void*>(create), static_cast<void*>(addChild),
++                     static_cast<void*>(setText), static_cast<void*>(toText), static_cast<void*>(widgetLibrary), static_cast<void*>(textLibrary));
++        return false;
++    }
++    functionAddChild = addChild;
++    functionSetText = setText;
++    functionToText = toText;
++    functionCreate = create;
++    return true;
++}
++
++Object* AddButton(Object* screen, const char16_t* label, int size) {
++    if (!Resolve()) return nullptr;
++    auto* base = reinterpret_cast<std::uint8_t*>(screen);
++    Object* list = *reinterpret_cast<Object**>(base + ScreenButtons);
++    Object* resume = *reinterpret_cast<Object**>(base + ScreenResume);
++    if (list == nullptr || resume == nullptr || resume->type == nullptr) return nullptr;
++    struct {
++        Object* context;
++        Object* type;
++        Object* player;
++        Object* result;
++    } create{screen, resume->type, nullptr, nullptr};
++    Call(widgetLibrary, functionCreate, &create);
++    Object* button = create.result;
++    if (button == nullptr) {
++        std::fprintf(stderr, "[game-ui] the game did not create the button\n");
++        return nullptr;
++    }
++    struct {
++        String in;
++        Text out;
++    } convert{{label, size, size}, {nullptr, 0}};
++    Call(textLibrary, functionToText, &convert);
++    std::memcpy(reinterpret_cast<std::uint8_t*>(button) + ButtonText, &convert.out, sizeof(convert.out));
++    Object* title = *reinterpret_cast<Object**>(reinterpret_cast<std::uint8_t*>(button) + ButtonTitle);
++    if (title != nullptr) {
++        struct {
++            Text text;
++        } set{convert.out};
++        Call(title, functionSetText, &set);
++    }
++    struct {
++        Object* content;
++        Object* slot;
++    } add{button, nullptr};
++    Call(list, functionAddChild, &add);
++    return add.slot ? button : nullptr;
++}
++
++void APS5_VABI HookConstruct(Object* screen) {
++    originalConstruct(screen);
++    if (!Resolve()) return;
++    auto* settings = AddButton(screen, u"PC SETTINGS", 12);
++    auto* quit = AddButton(screen, u"EXIT TO DESKTOP", 16);
++    std::lock_guard lock(buttonsMutex);
++    settingsButton = settings;
++    quitButton = quit;
++    isHovered = Find("IsHovered", "Widget", "Function");
++    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
++}
++
++void APS5_VABI HookDestruct(Object* screen) {
++    { std::lock_guard lock(buttonsMutex); settingsButton = quitButton = nullptr; }
++    originalDestruct(screen);
++}
++
++bool Patch(std::uintptr_t slot, std::uintptr_t expected, void* replacement) {
++    std::uintptr_t current = 0;
++    std::memcpy(&current, reinterpret_cast<const void*>(slot), sizeof(current));
++    if (current != expected) return false;
++    DWORD old = 0;
++    if (!VirtualProtect(reinterpret_cast<void*>(slot), sizeof(void*), PAGE_READWRITE, &old)) return false;
++    std::memcpy(reinterpret_cast<void*>(slot), &replacement, sizeof(replacement));
++    VirtualProtect(reinterpret_cast<void*>(slot), sizeof(void*), old, &old);
++    return true;
++}
++
++void Install() {
++    if (attempted.exchange(true) || !SarosNativeScale::executableSignatures().valid) return;
++    const char* enabled = std::getenv("SAROS_NATIVE_UI");
++    if (enabled == nullptr || std::string_view(enabled) != "1") return;
++    const std::uintptr_t construct = SystemMenuVtable + SlotConstruct * 8;
++    const std::uintptr_t destruct = SystemMenuVtable + SlotDestruct * 8;
++    const std::uintptr_t dispatch = SystemMenuVtable + SlotProcessEvent * 8;
++    std::uintptr_t dispatchCode = 0;
++    if (!Readable(SystemMenuVtable, 0x600) || !Readable(NameBlocks, 8) || !Readable(ObjectArray, sizeof(Chunks))) {
++        std::fprintf(stderr, "[game-ui] not installed: this is not the game build the menu entries were made for\n");
++        return;
++    }
++    std::memcpy(&dispatchCode, reinterpret_cast<const void*>(dispatch), sizeof(dispatchCode));
++    if (dispatchCode != ProcessEventCode || *reinterpret_cast<const std::uintptr_t*>(construct) != SystemMenuConstruct ||
++        *reinterpret_cast<const std::uintptr_t*>(destruct) != SystemMenuDestruct) {
++        std::fprintf(stderr, "[game-ui] not installed: this is not the game build the menu entries were made for\n");
++        return;
++    }
++    originalConstruct = reinterpret_cast<Method>(SystemMenuConstruct);
++    originalDestruct = reinterpret_cast<Method>(SystemMenuDestruct);
++    if (!Patch(construct, SystemMenuConstruct, reinterpret_cast<void*>(&HookConstruct)) || !Patch(destruct, SystemMenuDestruct, reinterpret_cast<void*>(&HookDestruct))) {
++        std::fprintf(stderr, "[game-ui] not installed: the pause menu's code is not where it is expected\n");
++        return;
++    }
++    installed.store(true);
++    std::fprintf(stderr, "[game-ui] installed\n");
++}
++
++}
++
++namespace GameUi {
++
++namespace {
++std::mutex motionMutex;
++bool lookActive = false;
++double pendingX = 0.0, pendingY = 0.0;
++}
++
++bool MouseDelta(double dx, double dy) {
++    std::lock_guard lock(motionMutex);
++    if (!lookActive) return false;
++    pendingX += dx;
++    pendingY += dy;
++    return true;
++}
++
++void ClearMouseDelta() {
++    std::lock_guard lock(motionMutex);
++    pendingX = pendingY = 0.0;
++}
++
++void UpdateCamera(void* world, bool gameplay) {
++    static const float fov = std::getenv("SAROS_CAMERA_FOV") ? static_cast<float>(std::atoi(std::getenv("SAROS_CAMERA_FOV"))) : 0.0f;
++    static const bool steady = std::getenv("SAROS_DISABLE_CAMERA_SHAKE") != nullptr;
++    static const bool direct = std::getenv("SAROS_DIRECT_MOUSE") != nullptr;
++    static const bool clockTest = std::getenv("SAROS_PC_TIMING_CHECK") != nullptr;
++    if ((!steady && !fov && !direct && !clockTest) || !world || !installed.load()) return;
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point retry{};
++    static Object *library = nullptr, *getPlayer = nullptr, *getCamera = nullptr, *setFov = nullptr, *stopShake = nullptr, *readFov = nullptr;
++    static Object *addYaw = nullptr, *addPitch = nullptr, *getTime = nullptr;
++    if (!library) {
++        if (Clock::now() < retry) return;
++        retry = Clock::now() + std::chrono::seconds(2);
++        getPlayer = Find("GetPlayerController", "GameplayStatics", "Function");
++        getCamera = Find("GetPlayerCameraManager", "GameplayStatics", "Function");
++        setFov = Find("FOV", "PlayerController", "Function");
++        readFov = Find("GetFOVAngle", "PlayerCameraManager", "Function");
++        stopShake = Find("StopAllCameraShakes", "PlayerCameraManager", "Function");
++        addYaw = Find("AddYawInput", "PlayerController", "Function");
++        addPitch = Find("AddPitchInput", "PlayerController", "Function");
++        getTime = Find("GetTimeSeconds", "GameplayStatics", "Function");
++        if (getPlayer && getCamera && setFov && stopShake && readFov)
++            library = Find("Default__GameplayStatics", "", "GameplayStatics");
++        if (!library) return;
++        std::fprintf(stderr, "[pc-camera] direct mouse %d, suppress camera shakes %d\n", direct && addYaw && addPitch, steady);
++    }
++    struct PlayerQuery { void* world; std::int32_t index; std::uint32_t pad; Object* result; };
++    double dx, dy;
++    {
++        std::lock_guard lock(motionMutex);
++        lookActive = direct && gameplay && addYaw && addPitch;
++        dx = std::exchange(pendingX, 0.0);
++        dy = std::exchange(pendingY, 0.0);
++    }
++    if (!gameplay) return;
++    if (direct && addYaw && addPitch && (dx || dy)) {
++        PlayerQuery player{world, 0, 0, nullptr};
++        Call(library, getPlayer, &player);
++        if (player.result) {
++            // Degrees per mouse count before the game's controller input scaling.
++            float yaw = static_cast<float>(dx * 0.08);
++            float pitch = static_cast<float>(dy * -0.08);
++            Call(player.result, addYaw, &yaw);
++            Call(player.result, addPitch, &pitch);
++        }
++    }
++    if (clockTest && getTime) {
++        static auto sample = Clock::time_point{};
++        auto now = Clock::now();
++        if (now >= sample) {
++            sample = now + std::chrono::seconds(5);
++            struct { void* world; double seconds; } time{world, 0.0};
++            Call(library, getTime, &time);
++            std::fprintf(stderr, "[pc-clock] world=%p elapsed=%.3f real=%.3f\n", world, time.seconds,
++                         std::chrono::duration<double>(now.time_since_epoch()).count());
++        }
++    }
++    if (!steady && !fov) return;
++    PlayerQuery camera{world, 0, 0, nullptr};
++    Call(library, getCamera, &camera);
++    if (!camera.result) return;
++    if (steady) {
++        bool immediately = true;
++        Call(camera.result, stopShake, &immediately);
++    }
++    static Object* lastCamera = nullptr;
++    if (fov >= 60 && fov <= 120 && (camera.result != lastCamera || Clock::now() >= retry)) {
++        retry = Clock::now() + std::chrono::seconds(1);
++        PlayerQuery player{world, 0, 0, nullptr};
++        Call(library, getPlayer, &player);
++        if (player.result) {
++            float angle = 0.0f;
++            Call(camera.result, readFov, &angle);
++            if (angle != fov) { float wanted = fov; Call(player.result, setFov, &wanted); }
++            if (camera.result != lastCamera) {
++                Call(camera.result, readFov, &angle);
++                std::fprintf(stderr, "[pc-camera] requested %.0f measured %.1f\n", fov, angle);
++                lastCamera = camera.result;
++            }
++        }
++    }
++}
++
++void Activate(bool pointer) {
++    std::lock_guard lock(buttonsMutex);
++    for (auto* button : {settingsButton, quitButton}) {
++        if (!button) continue;
++        bool selected = false;
++        if (pointer) {
++            if (isHovered) Call(button, isHovered, &selected);
++        } else {
++            std::uint32_t focused = 0;
++            std::memcpy(&focused, reinterpret_cast<const std::uint8_t*>(button) + ButtonFocused, sizeof(focused));
++            selected = focused != 0;
++        }
++        if (!selected) continue;
++        if (button == settingsButton) {
++            const auto* name = _wgetenv(L"SAROS_SETTINGS_EVENT");
++            HANDLE event = name ? OpenEventW(EVENT_MODIFY_STATE, FALSE, name) : nullptr;
++            if (event) { SetEvent(event); CloseHandle(event); }
++        } else {
++            SDL_Event quit{};
++            quit.type = SDL_QUIT;
++            SDL_PushEvent(&quit);
++        }
++        std::fprintf(stderr, "[pc-menu] %s chosen\n", button == settingsButton ? "settings" : "exit");
++        break;
++    }
++}
++
++void Pad(std::uint32_t buttons) {
++    Install();
++    const bool confirm = (buttons & ~lastButtons & PadCross) != 0;
++    lastButtons = buttons;
++    if (confirm && installed.load()) Activate(false);
++}
++}
+diff --git a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+index 3111e63..79a3c90 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+@@ -1,5 +1,6 @@
+ /* RC02 host distribution, modified 2026-11-22 by the release packager: native display, menu and player-local scale verification. */ #include "prx/libScePad/include/KeyboardMouse.hpp"
+ 
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -266,6 +267,7 @@ void Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+ }
+ 
+ void Pad::KeyboardMouse::Release() {
++    GameUi::ClearMouseDelta();
+     std::fill(pressed.begin(), pressed.end(), false);
+     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
+     stickAxes = {};
+@@ -323,7 +325,11 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
+             gyroCountsX += event.motion.xrel;
+             gyroCountsY += event.motion.yrel;
+         }
+-        if (mouseMode) mouse.Move(event.motion.xrel, event.motion.yrel);
++        if (mouseMode) {
++            const auto sensitivity = configuration.settings.mouseSensitivity;
++            if (!GameUi::MouseDelta(event.motion.xrel * sensitivity, event.motion.yrel * sensitivity * configuration.settings.mouseVerticalScale))
++                mouse.Move(event.motion.xrel, event.motion.yrel);
++        }
+         return requests;
+     }
+     if (event.type == SDL_MOUSEWHEEL) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index 63901ae..6810250 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "SDL.h"
+ #include "SarosMenuCursor.hpp"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include "prx/libSceVideoOut/include/PadInput.hpp"
+ #include "prx/libSceVideoOut/include/DualSenseStatus.hpp"
+ #include "prx/libScePad/include/PadTriggerEffect.hpp"
+@@ -613,6 +614,8 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
+ 
+ void PadInput::Update(const DisplayWindow& window) {
+     applyMappingSnapshot();
++    auto probe = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
++    GameUi::Pad(ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix() ? 0 : probe.buttons);
+     if (!hostFocusSynced && window.Handle() != nullptr) {
+         hostFocusSynced = true;
+         HostVolume volume;
+diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
+index bf9c8e5..1347555 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
+@@ -1,6 +1,7 @@
+ /* RC02 host distribution, modified 2026-11-22 by the release packager: native display, menu and player-local scale verification. */ #pragma once
+ 
+ #include "SDL.h"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ 
+ #ifdef _WIN32
+ #include "prx/libc/include/General.hpp"
+@@ -80,6 +81,7 @@ struct State {
+     int cursorX = 0;
+     int cursorY = 0;
+     bool trace = false;
++    bool usePointer = false;
+ };
+ 
+ inline State& state() {
+@@ -114,9 +116,11 @@ inline bool viewportWantsPointer() {
+         if (viewport == nullptr || *reinterpret_cast<const void* const*>(viewport) != guest<const void*>(GameViewportTable)) continue;
+         const auto capture = static_cast<CaptureMode>(viewport[MouseCaptureModeOffset]);
+         const auto* world = *reinterpret_cast<const void* const*>(context + WorldOffset);
+-        return viewport[IgnoreViewportInputOffset] != 0 ||
++        const bool pointer = viewport[IgnoreViewportInputOffset] != 0 ||
+                capture == CaptureMode::NoCapture || capture == CaptureMode::CaptureDuringMouseDown ||
+                (world != nullptr && guest<IsPausedFunction>(IsWorldPaused)(world));
++        GameUi::UpdateCamera(const_cast<void*>(world), !pointer);
++        return pointer;
+     }
+     return true;
+ }
+@@ -135,6 +139,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+     guest<PollFunction>(PollInput)(platform, deltaSeconds);
+     auto& s = state();
+     if (!s.installed.load(std::memory_order_acquire)) return;
++    if (!s.usePointer) { viewportWantsPointer(); return; }
+     updatePointerMode();
+     std::array<MouseEvent, 64> events;
+     std::size_t count = 0;
+@@ -180,6 +185,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+             handled = guest<DownFunction>(OnMouseDown)(slate, noPlatformWindow.data(), event.button, event.x, event.y);
+         } else if (event.type == EventType::Up && (s.held & bit) != 0) {
+             s.held &= ~bit;
++            if (event.button == 0) GameUi::Activate(true);
+             handled = guest<UpFunction>(OnMouseUp)(slate, event.button, event.x, event.y);
+         } else if (event.type == EventType::Wheel) {
+             handled = guest<WheelFunction>(OnMouseWheel)(slate, event.wheel, event.x, event.y);
+@@ -194,7 +200,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+ 
+ inline bool APS5_VABI attached(const void* platform) {
+     auto& s = state();
+-    return (s.installed.load(std::memory_order_acquire) && s.pointerMode.load(std::memory_order_acquire)) ||
++    return (s.installed.load(std::memory_order_acquire) && s.usePointer && s.pointerMode.load(std::memory_order_acquire)) ||
+            guest<AttachedFunction>(MouseAttached)(platform);
+ }
+ 
+@@ -213,8 +219,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
+ inline bool Initialize() {
+     static const bool installed = [] {
+         const char* option = std::getenv("SAROS_MENU_CURSOR");
+-        if (option == nullptr || std::string_view(option) != "1" || std::getenv("APS5_NO_PAD_INPUT") != nullptr) return false;
++        const bool pointer = option && std::string_view(option) == "1";
++        if ((!pointer && !std::getenv("SAROS_CAMERA_FOV") && !std::getenv("SAROS_DISABLE_CAMERA_SHAKE")) || std::getenv("APS5_NO_PAD_INPUT")) return false;
+         auto& s = state();
++        s.usePointer = pointer;
+         s.base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+         if (s.base == 0) return false;
+         std::array hooks{
+@@ -255,7 +263,7 @@ inline bool Initialize() {
+ }
+ 
+ inline bool Active() {
+-    return state().installed.load(std::memory_order_acquire);
++    return state().installed.load(std::memory_order_acquire) && state().usePointer;
+ }
+ 
+ inline bool PointerMode() {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
+index cdce8de..43747e3 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
+@@ -168,7 +168,7 @@ inline void update(std::uint64_t frame) {
+         !maximum.load(guestBase + 0x165ebde + 0x7999d6a, 60.0f) || maximum.address == minimum.address) return;
+     if (minimum.value[0] == 100 && minimum.value[1] == 100 && maximum.value[0] == 100 && maximum.value[1] == 100) return;
+     if (maximum.set() && minimum.set())
+-        std::fprintf(stderr, "[saros-native-scale] frame=%llu min=100 max=100 output=2560x1440\n",
++        std::fprintf(stderr, "[saros-native-scale] frame=%llu min=100 max=100\n",
+                      static_cast<unsigned long long>(frame));
+ }
+ }
+diff --git a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
+index 9e9c77a..e96156b 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
+@@ -36,13 +36,19 @@ inline ExecutableSignatures readSignatures(const wchar_t* path) {
+     if (!mapping) return result;
+     const auto* image = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+     if (image) {
++        constexpr DWORD canonicalWidth = 2560, canonicalHeight = 1440;
+         HCRYPTPROV provider{};
+         HCRYPTHASH hash{};
+         std::array<unsigned char, 32> digest{};
+         DWORD length = static_cast<DWORD>(digest.size());
+         if (CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+             CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
+-            CryptHashData(hash, image, static_cast<DWORD>(size.QuadPart), 0) &&
++            // The private conversion may replace just these two display dimensions.
++            CryptHashData(hash, image, signatureFileOffsets[0] + 3, 0) &&
++            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalWidth), 4, 0) &&
++            CryptHashData(hash, image + signatureFileOffsets[0] + 7, signatureFileOffsets[1] - signatureFileOffsets[0] - 4, 0) &&
++            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalHeight), 4, 0) &&
++            CryptHashData(hash, image + signatureFileOffsets[1] + 7, static_cast<DWORD>(size.QuadPart) - signatureFileOffsets[1] - 7, 0) &&
+             CryptGetHashParam(hash, HP_HASHVAL, digest.data(), &length, 0) &&
+             length == digest.size() && (digest == verifiedGuestSha256 || digest == framedGuestSha256)) {
+             for (std::size_t i = 0; i < result.words.size(); ++i)
+diff --git a/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index 3d3c62a..155e063 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -721,6 +721,12 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+         };
+         const auto plane = overlayPlane();
+         if (req.index >= 0 && !req.unregistered) {
++            static std::uint64_t previousExtent = 0;
++            const auto extent = (static_cast<std::uint64_t>(req.width) << 32) | req.height;
++            if (extent != previousExtent) {
++                std::fprintf(stderr, "[pc-display] game buffer %ux%u\n", req.width, req.height);
++                previousExtent = extent;
++            }
+             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
+             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
+         } else {

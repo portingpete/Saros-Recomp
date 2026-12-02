@@ -18,10 +18,16 @@ The helper's source and releases are at github.com/purelogiccode/SimpleXisoDrive
 Use an NTFS workspace and enable Windows Developer Mode for cross-drive links.
 Keep the archive at the same path between launches.
 
-At 1440p, Performance uses native FXAA. Fast keeps the same detail settings and
-skips redundant target refreshes. Fast with reduced detail lowers geometry and
-scene detail. Classic uses the earlier renderer at either resolution. Select 720p
-for a 60 FPS cap, borderless to fill the desktop, or Controller for both gamepad sticks.
+Open PC Settings from the pause menu or press F2. Use Controls to rebind keys
+and mouse buttons. Keyboard prompts follow the first binding at the next launch.
+Choose Controller in the launcher to use the original prompts and both sticks.
+Pause > Settings > Audio has master, music, sound effects and dialogue volume.
+Exit to Desktop is at the bottom of the pause menu.
+
+Windowed uses the chosen resolution. Borderless follows your desktop. Exclusive
+fullscreen uses the selected mode and refresh rate if the display supports it.
+The renderer uses full internal resolution. Settings marked * need a restart for
+the full change, including higher frame limits. FPS depends on the hardware.
 
 On the first two screens, hold Enter, Space, or controller Cross for about
 three seconds. In the Movement & Camera tutorial, use WASD to walk and the

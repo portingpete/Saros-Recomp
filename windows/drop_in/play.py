@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +23,7 @@ WINDOWS = HERE.parent
 KIT = WINDOWS.parent
 TOOLS = KIT / "tools"
 sys.path.insert(0, str(WINDOWS))
+from drop_in import pc_display, pc_settings
 import build_display_profile
 from drop_in.archive_view import mounted_archive
 from recompile_guest import guest_manifest
@@ -155,7 +157,7 @@ def assets(game):
                     raise ValueError(f"Select the original game files. This folder is linked: {Path(folder) / child}")
             for filename in filenames:
                 rel = (Path(folder) / filename).relative_to(game)
-                if rel != DISPLAY and rel != PROFILE and not filename.lower().endswith(".guest.prx"):
+                if rel not in (DISPLAY, PROFILE, PAKS / pc_settings.PAK) and not filename.lower().endswith(".guest.prx"):
                     yield rel
 
 def asset_is_current(source, target, info, in_place):
@@ -282,13 +284,13 @@ def link_asset(source, target, *, allow_symlink):
     return True
 
 
-def stage_assets(game, app, in_place, low):
+def stage_assets(game, app, in_place, low, size=None):
     if not (game / PROJECT).is_file():
         write_changed(app / PROJECT, b'{\n  "FileVersion": 3\n}\n')
     command = game / COMMAND_LINE
     text = command.read_text(encoding="utf-8-sig").strip() if command.is_file() else '-project="../../../Guest/Guest.uproject"'
     text = re.sub(r"(?i)(?<!\S)-Res[XY]=\d+(?=\s|$)", "", text).strip()
-    width, height = (1280, 720) if low else (2560, 1440)
+    width, height = size or ((1280, 720) if low else (2560, 1440))
     extra = [x for x in ("-Sound", "-NoThreadTimeout", "-NoSplash", "-NoMovie", f"-ResX={width}", f"-ResY={height}")
              if x.lower() not in text.lower().split()]
     write_changed(app / COMMAND_LINE, (" ".join([text, *extra]).strip() + "\n").encode())
@@ -317,7 +319,7 @@ def stage_assets(game, app, in_place, low):
             if temp.exists():
                 update_entry(temp)
 
-def prepare_guest(game, play, workspace, low, updated_framing):
+def prepare_guest(game, play, workspace, low, updated_framing, size):
     def decode(source, dest):
         with source.open("rb") as f:
             plain = f.read(4) == b"\x7fELF"
@@ -338,6 +340,10 @@ def prepare_guest(game, play, workspace, low, updated_framing):
                         "--relinker", TOOLS / "relinker.exe", "--elf", elf, "--modules", work,
                         "--output", images, *(["--720p"] if low else []),
                         *(["--updated-framing"] if updated_framing else [])], check=True)
+        if size not in ((1280, 720), pc_display.DEFAULT_SIZE):
+            canonical = guest_manifest(False, updated_framing)["Saros.exe"]
+            if not pc_display.verified_title(images / "Saros.exe", size, canonical, resize=True):
+                raise ValueError("Could not verify the display initializers in the relinked title")
         if not play.exists():
             images.rename(play)
         else:
@@ -420,7 +426,7 @@ def resolve_profile(requested, low, runtime):
     if requested not in PROFILES:
         raise ValueError(f"Unknown gameplay profile {requested!r}. Choose from {', '.join(PROFILES)}.")
     if requested != "classic" and (low or not available):
-        raise ValueError("Performance profiles require the updated Windows kit and the 1440p120 preset.")
+        raise ValueError("Performance profiles require the updated Windows kit and a resolution other than 1280 x 720.")
     return requested
 
 
@@ -443,9 +449,17 @@ def run_game(args, source, game, workspace, in_place):
     preset = args.preset or config.get("display", "preset", fallback="1440p120")
     mode = args.display or config.get("display", "mode", fallback="windowed")
     aim = args.aim or config.get("input", "aim", fallback="mouse")
-    if preset not in ("1440p120", "720p60") or mode not in ("windowed", "borderless") or aim not in ("mouse", "controller"):
-        raise ValueError("Check display.ini. Use 1440p120 or 720p60, windowed or borderless, and mouse or controller.")
-    low = preset == "720p60"
+    if preset not in (*pc_display.PRESETS, "desktop") or mode not in ("windowed", "borderless", "exclusive") or aim not in ("mouse", "controller"):
+        raise ValueError("Unrecognized resolution, display mode or input choice in display.ini.")
+    chosen = pc_settings.load(KIT)
+    size = pc_display.display_size(preset, mode)
+    if mode == "exclusive":
+        refresh = chosen["display", "refresh_rate"]
+        if not pc_display.supports_exclusive(size, 0 if refresh == "default" else int(refresh)):
+            print("Exclusive display mode unavailable. Using the desktop resolution in borderless mode.", flush=True)
+            mode = "borderless"
+            size = pc_display.display_size(preset, mode)
+    low = size == (1280, 720)
     profile = resolve_profile(args.profile or config.get("display", "profile", fallback="auto"), low, runtime)
     optimized = profile != "classic"
     overlay = "reduced-detail" if profile == "reduced-detail" else "performance" if optimized else "selectable"
@@ -462,18 +476,20 @@ def run_game(args, source, game, workspace, in_place):
     files = [play / name for name in expected]
     regenerate = not all(f.is_file() for f in files) or receipt.get("guest_manifest") != digest(WINDOWS / "guest-files.json")
     regenerate = regenerate or receipt.get("preset", "1440p120") != preset
+    regenerate = regenerate or tuple(receipt.get("size", (1280, 720) if low else pc_display.DEFAULT_SIZE)) != size
     regenerate = regenerate or receipt.get("guest_framing") != runtime.get("guest_framing")
     if args.check and not regenerate:
-        regenerate = any(digest(play / name) != sha for name, sha in expected.items())
+        regenerate = any(digest(play / name) != sha for name, sha in expected.items() if name != "Saros.exe")
+        regenerate |= not pc_display.verified_title(play / "Saros.exe", size, guest_manifest(False, updated_framing)["Saros.exe"])
     if not stamp.is_file() or args.check:
         check_content_space(game, play / "app0", workspace, in_place)
     if regenerate:
         print("Preparing the Windows game files. This runs once.", flush=True)
         stamp.unlink(missing_ok=True)
-        prepare_guest(game, play, workspace, low, updated_framing)
+        prepare_guest(game, play, workspace, low, updated_framing, size)
     paks = play / "app0" / PAKS
     paks.mkdir(parents=True, exist_ok=True)
-    stage_assets(game, play / "app0", in_place, low)
+    stage_assets(game, play / "app0", in_place, low, size)
     complete = (not regenerate and receipt.get("runtime") == build and
                 receipt.get("overlay", "selectable") == overlay and
                 all((play / "libs" / name).is_file() for name in runtime["files"]) and
@@ -491,11 +507,14 @@ def run_game(args, source, game, workspace, in_place):
             os.replace(performance, play / "app0" / PROFILE)
         print("Verifying the bundled Windows runtime.", flush=True)
         install_host(play, host_files, optimized)
-        write_json(stamp, {"runtime": build, "preset": preset, "overlay": overlay,
+        write_json(stamp, {"runtime": build, "preset": preset, "size": size, "overlay": overlay,
                           "guest_framing": runtime.get("guest_framing"), "guest_manifest": digest(WINDOWS / "guest-files.json")})
     controls = play / "anyps5-input.ini"
     if not controls.exists():
         shutil.copyfile(HERE / "controls.ini", controls)
+    pc_settings.write_input(controls, chosen)
+    pc_settings.build_pak(TOOLS / "repak.exe", game / PAKS / "pakchunk0-ps5.pak", play / "app0" / PROFILE,
+                          paks / pc_settings.PAK, chosen, controls, aim == "mouse", size)
     if not args.workspace:
         try:
             write_json(KIT / "last-game.json", {"folder": str(source)})
@@ -511,7 +530,20 @@ def run_game(args, source, game, workspace, in_place):
         environment.update(read_json(HERE / "performance-environment.json"))
     if profile in ("fast", "reduced-detail"):
         environment["KYTY_SMART_TARGET_REFRESH"] = "4"
-    groups = build_performance_profile.REDUCED_GROUPS if profile == "reduced-detail" else None
+    groups = dict(build_performance_profile.REDUCED_GROUPS) if profile == "reduced-detail" else {}
+    groups.update(pc_settings.applied(chosen, "group"))
+    environment.update(pc_settings.applied(chosen, "env"))
+    environment.update(ANYPS5_INPUT_WATCH="1", SAROS_NATIVE_UI="1", SAROS_SETTINGS_EVENT=f"SarosSettingsPanel-{os.getpid()}")
+    environment.setdefault("SAROS_DISPLAY_HZ", "0")
+    rate = pc_settings.high_vblank(chosen["display", "frame_limit"], size)
+    if rate:
+        environment["ANYPS5_VBLANK_HZ"] = rate
+    if os.environ.get("APS5_PAD_INPUT_FILE"):
+        environment["APS5_PAD_INPUT_FILE"] = os.environ["APS5_PAD_INPUT_FILE"]
+    if aim == "mouse" and chosen["input", "mouse_look"] != "stick":
+        environment["SAROS_DIRECT_MOUSE"] = "1"
+    if os.environ.get("SAROS_PC_TIMING_CHECK") == "1":
+        environment["SAROS_PC_TIMING_CHECK"] = "1"
     mouse_enabled = "1" if aim == "mouse" else "0"
     environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR=mouse_enabled)
     for variable, relative in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming"),
@@ -519,9 +551,16 @@ def run_game(args, source, game, workspace, in_place):
         folder = workspace / "state" / relative
         folder.mkdir(parents=True, exist_ok=True)
         environment[variable] = str(folder)
-    with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
-        status = launch(play, "native-upload-scatter", env_overrides=environment, display_mode=mode, low=low, output=log,
-                        group_overrides=groups)
+    from drop_in import ingame_menu
+    closed = threading.Event()
+    watcher = threading.Thread(target=ingame_menu.watch, args=(KIT, play, closed, size), daemon=True)
+    watcher.start()
+    try:
+        with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
+            status = launch(play, "native-upload-scatter", env_overrides=environment, display_mode=mode, low=low, output=log,
+                            group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size)
+    finally:
+        closed.set()
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0
@@ -551,9 +590,10 @@ if __name__ == "__main__":
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--fullscreen", dest="display", action="store_const", const="borderless",
                          help="Fill the monitor with a borderless window")
+    display.add_argument("--exclusive", dest="display", action="store_const", const="exclusive")
     display.add_argument("--windowed", dest="display", action="store_const", const="windowed",
                          help="Use the selected preset's window size")
-    parser.add_argument("--preset", choices=("1440p120", "720p60"), help="Override display.ini for this launch")
+    parser.add_argument("--preset", choices=(*pc_display.PRESETS, "desktop"), help="Override display.ini for this launch")
     parser.add_argument("--profile", choices=PROFILES, help="Choose the gameplay profile for this launch")
     parser.add_argument("--aim", choices=("mouse", "controller"), help="Choose the camera input")
     parser.add_argument("--in-place", action="store_true", help="Link original game files across drives (automatic for .zar)")

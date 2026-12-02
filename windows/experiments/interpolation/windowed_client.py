@@ -1,4 +1,4 @@
-"""Set the Saros window to the 2560 Ã— 1440 client size used in the gameplay tests."""
+"""Set the Saros window to the requested client size in physical pixels."""
 import ctypes
 from ctypes import wintypes
 import time
@@ -25,13 +25,18 @@ def resize(pid, find_windows, timeout=5.0, *, client_size=(WIDTH, HEIGHT)):
     if not old: raise ctypes.WinError(ctypes.get_last_error())
     try:
         original_style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-        style = ((original_style & ~(win32con.WS_CAPTION | win32con.WS_THICKFRAME)) | win32con.WS_POPUP) & 0xffffffff
+        style = ((original_style & ~win32con.WS_POPUP) | win32con.WS_OVERLAPPEDWINDOW) & 0xffffffff
         exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & 0xffffffff
         dpi = user.GetDpiForWindow(hwnd)
         if not dpi: raise ctypes.WinError(ctypes.get_last_error())
         rect = wintypes.RECT(0, 0, *client_size)
         if not user.AdjustWindowRectExForDpi(ctypes.byref(rect), style, bool(win32gui.GetMenu(hwnd)), exstyle, dpi):
             raise ctypes.WinError(ctypes.get_last_error())
+        if rect.right-rect.left > before_mode["width"] or rect.bottom-rect.top > before_mode["height"]:
+            style = ((original_style & ~win32con.WS_OVERLAPPEDWINDOW) | win32con.WS_POPUP) & 0xffffffff
+            rect = wintypes.RECT(0, 0, *client_size)
+            if not user.AdjustWindowRectExForDpi(ctypes.byref(rect), style, False, exstyle, dpi):
+                raise ctypes.WinError(ctypes.get_last_error())
         if win32process.GetWindowThreadProcessId(hwnd)[1] != pid: raise RuntimeError('window owner changed before resize')
         signed_style = ctypes.c_int32(style).value
         win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, signed_style)

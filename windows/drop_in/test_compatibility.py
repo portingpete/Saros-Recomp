@@ -12,11 +12,63 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from drop_in import play
+from drop_in import controls_dialog, pc_display, pc_settings, play, prompt_icons
 import recompile_guest as guest
 
 
 class LauncherCompatibility(unittest.TestCase):
+    def test_resized_title_checks_every_other_byte(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(pc_display, "SIZE_WORDS", (7, 17)):
+            title = Path(temp) / "Saros.exe"
+            original = bytearray(32)
+            for offset, value in zip(pc_display.SIZE_WORDS, pc_display.DEFAULT_SIZE):
+                original[offset-3:offset] = bytes.fromhex("41c707")
+                struct.pack_into("<I", original, offset, value)
+            title.write_bytes(original)
+            digest = hashlib.sha256(original).hexdigest()
+            wide = (3440, 1440)
+            self.assertFalse(pc_display.verified_title(title, wide, digest))
+            self.assertTrue(pc_display.verified_title(title, wide, digest, resize=True))
+            self.assertTrue(pc_display.verified_title(title, wide, digest))
+            modified = title.read_bytes()[:-1] + b"!"
+            title.write_bytes(modified)
+            self.assertFalse(pc_display.verified_title(title, wide, digest, resize=True))
+            self.assertEqual(title.read_bytes(), modified)
+
+    def test_frame_limits_use_preset_clock_until_a_higher_rate_is_needed(self):
+        for limit in ("default", "30", "90", "120"):
+            self.assertIsNone(pc_settings.high_vblank(limit, (3440, 1440)))
+        self.assertEqual(pc_settings.high_vblank("90", (1280, 720)), "90")
+        self.assertEqual(pc_settings.high_vblank("165", (3440, 1440)), "165")
+        self.assertEqual(pc_settings.high_vblank("0", (2560, 1440)), "360")
+
+    def test_binding_edits_and_prompt_priority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            controls = Path(temp) / "input.ini"
+            text = "# player controls\r\nCross = KEY:E\r\nMouseSensitivity = 1\r\nCross = KEY:Q\r\n"
+            controls.write_bytes(text.encode("utf-8-sig"))
+            controls_dialog.write(controls, "Cross", ["MOUSE:X1", "KEY:F"])
+            pc_settings.write_input(controls, {("input", "mouse_sensitivity"): "2"})
+            actual = controls.read_bytes().decode("utf-8-sig")
+            self.assertEqual(actual, "# player controls\r\nCross = MOUSE:X1\r\nCross = KEY:F\r\nMouseSensitivity = 2\r\n")
+            self.assertEqual(prompt_icons.bindings(actual)[prompt_icons.BUTTONS["Cross"]], prompt_icons.MOUSE["X1"])
+            controls_dialog.write(controls, "Cross", [])
+            self.assertNotIn("Cross", controls_dialog.read(controls))
+
+    def test_movement_tutorial_preserves_other_localized_strings_and_keys(self):
+        header = bytes(16) + bytes([3]) + struct.pack("<q", 29) + b"keys"
+        def entry(text, refs):
+            raw = (text + chr(0)).encode("ascii")
+            return struct.pack("<i", len(raw)) + raw + struct.pack("<I", refs)
+        unchanged = entry("unrelated", 2)
+        before = header + struct.pack("<I", 2) + unchanged + entry('Use <input action="Move"/>', 7)
+        keys = prompt_icons.move_keys("LeftStickUp = KEY:I\nLeftStickLeft = KEY:J\nLeftStickDown = KEY:K\nLeftStickRight = KEY:L")
+        after = prompt_icons.movement_tutorial(before, keys)
+        self.assertTrue(after.startswith(header + struct.pack("<I", 2) + unchanged))
+        self.assertIn(("Use [I] [J] [K] [L]" + chr(0)).encode("utf-16-le"), after)
+        self.assertEqual(after[-4:], struct.pack("<I", 7))
+        self.assertEqual(prompt_icons.movement_tutorial(after, keys), after)
+
     def test_profile_selection_with_older_installs_and_presets(self):
         runtime = {"performance_renderer_sha256": "available"}
         self.assertEqual(play.resolve_profile("auto", False, runtime), "performance")

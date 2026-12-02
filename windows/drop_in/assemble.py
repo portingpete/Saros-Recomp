@@ -16,7 +16,8 @@ XISO = "f80a48bc7366f8072d487639e6461b6ff402e37e1a6ed6e96efc1aa3fb27151f"
 UNWRAP = "d5fe77f593faff316b2e513cc97582f1229789c998b7f790b1ce497d85f5e21a"
 RUNTIME_SCRIPTS = (
     "drop_in/play.py", "drop_in/archive_view.py", "drop_in/controls.ini", "build_display_profile.py", "recompile_guest.py",
-    "drop_in/performance-environment.json", "drop_in/launcher_dialog.py",
+    "drop_in/performance-environment.json", "drop_in/launcher_dialog.py", "drop_in/ingame_menu.py", "drop_in/pc_settings.py",
+    "drop_in/pc_display.py", "drop_in/prompt_icons.py", "drop_in/controls_dialog.py",
     "guest-files.json", "30fps-environment.json", "run_milestone.py",
     "experiments/interpolation/windowed_client.py", "experiments/interpolation/build_performance_profile.py",
 )
