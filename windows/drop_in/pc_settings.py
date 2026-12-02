@@ -64,7 +64,7 @@ OPTIONS = [
     Option("input", "mouse_look", "Mouse aiming",
            {"default": "Direct camera input", "stick": "Virtual right stick"}, {"stick": {"aim": "stick"}}),
     Option("input", "prompts", "Button prompts",
-           {"default": "Match camera input", "keyboard": "Keyboard and mouse", "controller": "Controller"},
+           {"default": "Automatic", "keyboard": "Keyboard and mouse", "controller": "Controller"},
            {n: {"prompts": n} for n in ("keyboard", "controller")}),
     Option("input", "mouse_sensitivity", "Mouse sensitivity",
            {"default": "Use input file", "0.5": "0.5x", "0.75": "0.75x", "1": "1x", "1.25": "1.25x", "1.5": "1.5x", "2": "2x", "3": "3x"},
@@ -266,7 +266,7 @@ def build_pak(repak, original, profile_pak, destination, values, controls, keybo
         lines += ["rhi.EnableConsole120Fps=1", "rhi.SyncInterval=0"]
     entries = {ENTRY: profile_with(get(profile_pak, ENTRY), lines, groups)}
     prompts = values["input", "prompts"]
-    if prompts == "keyboard" or (prompts == "default" and keyboard):
+    if prompts == "keyboard":
         bindings = controls.read_text(encoding="utf-8-sig")
         entries[prompt_icons.ENTRY] = prompt_icons.remap(get(original, prompt_icons.ENTRY), prompt_icons.bindings(bindings))
         label = prompt_icons.move_keys(bindings)

@@ -154,6 +154,58 @@ class LauncherCompatibility(unittest.TestCase):
             self.assertEqual(menu.command(2, 0, 0), 1)
             self.assertEqual(menu.command(2, 0, 0), 0)
 
+    def test_prompts_setting_is_automatic_live_and_icons_are_bundled(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            menu = ingame_menu.Menu(kit, kit, (3440, 1440))
+            menu.command(6, 0, 0)
+            menu.command(5, 3, 0)  # CONTROLS tab
+            rows = menu.view()[3]
+            prompts_row = next(r for r in rows if r[6] == "prompts")
+            self.assertEqual(prompts_row[1], "Automatic")
+            self.assertEqual(prompts_row[3], 0)  # live (no FLAG_RESTART), unmodified
+            self.assertEqual(ingame_menu.HEADER.size, 48)
+            self.assertEqual(ingame_menu.BYTES, 25424)
+
+            prompts_idx = next(i for i, r in enumerate(rows) if r[6] == "prompts")
+            menu.command(1, prompts_idx, 1)
+            self.assertEqual(pc_settings.load(kit)["input", "prompts"], "keyboard")
+            self.assertEqual(menu.view()[3][prompts_idx][1], "Keyboard and mouse")
+            menu.command(1, prompts_idx, 1)
+            self.assertEqual(pc_settings.load(kit)["input", "prompts"], "controller")
+            self.assertEqual(menu.view()[3][prompts_idx][1], "Controller")
+
+        icons_dir = Path(__file__).resolve().parent / "prompt_icons"
+        self.assertTrue((icons_dir / "LICENSE-CC0-Kenney.txt").is_file())
+        for name in ("keyboard_q.png", "keyboard_e.png", "keyboard_escape.png", "keyboard_space.png",
+                     "keyboard_shift.png", "mouse_left.png", "mouse_right.png", "wasd.png", "mouse_move.png"):
+            raw = (icons_dir / name).read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), f"{name} is not a PNG")
+            w, h = struct.unpack_from(">II", raw, 16)
+            self.assertEqual((w, h), (128, 128), f"{name} unexpected dimensions {(w, h)}")
+
+    def test_build_pak_keeps_font_dynamic_in_automatic_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controls = root / "controls.ini"
+            controls.write_text("Cross = KEY:Space\n", encoding="utf-8")
+            destination = root / "out.pak"
+            values = pc_settings.load(root)
+            self.assertEqual(values["input", "prompts"], "default")
+
+            packed_entries = []
+            def fake_pack(cmd, **kwargs):
+                packed_root = Path(cmd[-2])
+                packed_entries.extend(str(p.relative_to(packed_root).as_posix()) for p in packed_root.rglob("*") if p.is_file())
+                Path(cmd[-1]).write_bytes(b"pak")
+
+            with (patch.object(pc_settings.subprocess, "check_output", return_value=b"[SarosNativeFXAA DeviceProfile]\r\n"),
+                  patch.object(pc_settings.subprocess, "run", side_effect=fake_pack) as pak_run):
+                pc_settings.build_pak("repak.exe", "orig.pak", "profile.pak", destination, values, controls, True, (3440, 1440))
+                self.assertEqual(pak_run.call_count, 1)
+                self.assertNotIn(prompt_icons.ENTRY, packed_entries)
+                self.assertEqual(packed_entries, [pc_settings.ENTRY])
+
     def test_resized_title_checks_every_other_byte(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pc_display, "SIZE_WORDS", (7, 17)):
             title = Path(temp) / "Saros.exe"

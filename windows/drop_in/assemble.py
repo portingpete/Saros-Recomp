@@ -73,6 +73,16 @@ def assemble(a):
         out = kit / "windows" / name
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(WINDOWS / name, out)
+    prompt_icons_dir = HERE / "prompt_icons"
+    if prompt_icons_dir.is_dir():
+        target_icons = kit / "windows/drop_in/prompt_icons"
+        target_icons.mkdir(parents=True, exist_ok=True)
+        for icon in prompt_icons_dir.glob("*.png"):
+            shutil.copyfile(icon, target_icons / icon.name)
+        kenney_license = prompt_icons_dir / "LICENSE-CC0-Kenney.txt"
+        if kenney_license.is_file():
+            shutil.copyfile(kenney_license, target_icons / kenney_license.name)
+            shutil.copyfile(kenney_license, licenses / "Kenney-Input-Prompts-CC0.txt")
     with zipfile.ZipFile(a.python_zip) as python:
         python.extractall(tools / "python")
     with zipfile.ZipFile(a.pywin32) as win32:

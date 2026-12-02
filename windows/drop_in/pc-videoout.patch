@@ -45,10 +45,10 @@ index 007c3d8..6b75b0c 100644
      "MouseInput.cpp.obj",
 diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
 new file mode 100644
-index 0000000..6209fea
+index 0000000..bc9fafe
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,23 @@
 +#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +
@@ -66,6 +66,8 @@ index 0000000..6209fea
 +void ClearMouseDelta();
 +enum class PointerAction { Move, Down, Up, Cancel };
 +bool PausePointer(double x, double y, PointerAction action);
++void NotifyInputSource(bool keyboardMouse);
++void TickPrompts();
 +
 +}
 +
@@ -167,10 +169,10 @@ index ccfb26a..9fdd3a0 100644
          return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..717f7fc
+index 0000000..ea0df56
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,1620 @@
+@@ -0,0 +1,2398 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -179,18 +181,22 @@ index 0000000..717f7fc
 +#include <windows.h>
 +
 +#include "VerifiedGuestSignatures.hpp"
-+#include <mutex>
++#include <algorithm>
 +#include <array>
++#include <atomic>
 +#include <chrono>
 +#include <cmath>
-+#include <utility>
-+#include <algorithm>
-+#include <string>
-+#include <atomic>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <cctype>
++#include <fstream>
++#include <mutex>
++#include <string>
 +#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
 +
 +#include "SDL_events.h"
 +#include "prx/libc/include/general/VabiMacros.hpp"
@@ -450,22 +456,29 @@ index 0000000..717f7fc
 +};
 +
 +struct MenuChannel {
-+    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab, liveFov;
++    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab, liveFov, livePromptMode;
 +    char16_t headerTitle[TitleUnits];
 +    char16_t tabNames[TabCount][TabUnits];
 +    MenuRowData rows[RowCount];
 +};
-+static_assert(sizeof(MenuChannel) == 25420);
++static_assert(sizeof(MenuChannel) == 25424);
 +
 +MenuChannel* channel() {
 +    static MenuChannel* const memory = []() -> MenuChannel* {
 +        wchar_t name[100]{};
 +        const auto len = GetEnvironmentVariableW(L"SAROS_NATIVE_MENU", name, 100);
-+        if (!len || len >= 100) return nullptr;
++        if (!len || len >= 100) {
++            std::fprintf(stderr, "[pc-menu] SAROS_NATIVE_MENU missing (len=%lu)\n", static_cast<unsigned long>(len));
++            return nullptr;
++        }
 +        HANDLE map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
-+        if (!map) return nullptr;
++        if (!map) {
++            std::fprintf(stderr, "[pc-menu] OpenFileMappingW failed err=%lu\n", GetLastError());
++            return nullptr;
++        }
 +        auto* view = static_cast<MenuChannel*>(MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(MenuChannel)));
 +        CloseHandle(map);
++        if (!view) std::fprintf(stderr, "[pc-menu] MapViewOfFile failed err=%lu\n", GetLastError());
 +        return view;
 +    }();
 +    return memory;
@@ -522,6 +535,24 @@ index 0000000..717f7fc
 +std::atomic<float> requestedFov{std::getenv("SAROS_CAMERA_FOV") ? static_cast<float>(std::atoi(std::getenv("SAROS_CAMERA_FOV"))) : 0.0f};
 +std::atomic<bool> fovDirty{false};
 +
++int initialPromptMode() {
++    const char* mode = std::getenv("SAROS_PROMPT_MODE");
++    if (!mode) return 0;
++    if (std::string_view(mode) == "keyboard") return 1;
++    if (std::string_view(mode) == "controller") return 2;
++    return 0;
++}
++int lastChannelPromptMode = initialPromptMode();
++std::atomic<int> requestedPromptMode{initialPromptMode()};
++std::atomic<bool> lastInputKbm{[] {
++    const char* mp = std::getenv("ANYPS5_MOUSE_PAD");
++    return mp != nullptr && std::string_view(mp) == "1";
++}()};
++constexpr std::size_t ImageBrushOffset = 0x170;
++constexpr std::size_t ImageResourceOffset = ImageBrushOffset + 0x38;
++bool promptForceRefresh = false;
++void clearPromptPcOverrides();
++
 +std::atomic<unsigned> pulseButton{0};
 +std::atomic<ULONGLONG> pulseUntil{0};
 +int wantedTab = -1, lastTab = -1;
@@ -552,7 +583,10 @@ index 0000000..717f7fc
 +
 +void command(Command kind, int row = 0, int argument = 0) {
 +    auto* m = channel();
-+    if (!m || waiting) return;
++    if (!m || waiting) {
++        if (!m && kind == Open) std::fprintf(stderr, "[pc-menu] command(Open) dropped: null channel\n");
++        return;
++    }
 +    m->command = kind;
 +    m->row = row;
 +    m->argument = argument;
@@ -664,6 +698,11 @@ index 0000000..717f7fc
 +    if (pcMenuFailed || !pauseScreen || !Resolve()) return false;
 +    Object* stockSettings = field(pauseScreen, ScreenPageSettings);
 +    if (!stockSettings || !stockSettings->type) {
++        static bool loggedNull = false;
++        if (!loggedNull) {
++            loggedNull = true;
++            std::fprintf(stderr, "[pc-menu] ensurePcMenu waiting: ScreenPageSettings=%p\n", static_cast<void*>(stockSettings));
++        }
 +        return false; // Page_Settings may still be initializing; caller can retry on next tick.
 +    }
 +    Object* overlayPage = field(pauseScreen, ScreenPageOverlay);
@@ -896,6 +935,9 @@ index 0000000..717f7fc
 +                 static_cast<unsigned>(arrowMask),
 +                 static_cast<std::size_t>(std::count_if(pcEnumRows.begin(), pcEnumRows.end(), [](Object* r) { return r != nullptr; })),
 +                 static_cast<std::size_t>(std::count_if(pcSliderRows.begin(), pcSliderRows.end(), [](Object* r) { return r != nullptr; })));
++    if (pcMenu) {
++        promptForceRefresh = true;
++    }
 +    return pcEnumRows[0] != nullptr;
 +}
 +
@@ -939,6 +981,7 @@ index 0000000..717f7fc
 +}
 +
 +void resetPage() {
++    clearPromptPcOverrides();
 +    pcState.store(0);
 +    queuedInput.store(0);
 +    queuedWheel.store(0);
@@ -992,6 +1035,11 @@ index 0000000..717f7fc
 +        lastChannelFov = m.liveFov;
 +        requestedFov.store(m.liveFov >= 60 && m.liveFov <= 120 ? static_cast<float>(m.liveFov) : 0.0f);
 +        fovDirty.store(true);
++    }
++    if (m.livePromptMode != lastChannelPromptMode) {
++        lastChannelPromptMode = m.livePromptMode;
++        requestedPromptMode.store(m.livePromptMode);
++        std::fprintf(stderr, "[pc-prompts] setting mode=%d\n", m.livePromptMode);
 +    }
 +    if (m.state == 0) {
 +        if (showing) {
@@ -1157,6 +1205,7 @@ index 0000000..717f7fc
 +        setWidthOverride = Find("SetWidthOverride", "SizeBox", "Function");
 +        geometry = Find("GetCachedGeometry", "Widget", "Function");
 +    }
++    promptForceRefresh = true;
 +    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
 +}
 +
@@ -1728,6 +1777,9 @@ index 0000000..717f7fc
 +bool MenuMessage(unsigned msg, std::uintptr_t wp, std::intptr_t lp) {
 +    const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
 +    const bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
++    if ((down && !(lp & (1LL << 30))) || msg == WM_XBUTTONDOWN) {
++        NotifyInputSource(true);
++    }
 +    if (wp == VK_F2 && (down || up) && installed.load()) {
 +        if (down && !(lp & (1LL << 30))) {
 +            if (InSettings()) queuedInput.store(VK_ESCAPE);
@@ -1790,6 +1842,734 @@ index 0000000..717f7fc
 +        if (focused) { choose(row); break; }
 +    }
 +}
++} // namespace GameUi
++
++namespace {
++namespace Prompts {
++
++constexpr std::uintptr_t ImportBufferAsTexture = 0x4a3a9e0;
++constexpr std::uintptr_t SetBrushResource = 0x1660ac8;
++using ImportBufferFn = Object* APS5_VABI (*)(const void* data, std::int64_t size);
++using SetResourceFn = void APS5_VABI (*)(Object* image, Object* resource);
++
++enum SlotId {
++    SlotCross = 0, SlotCrossBw, SlotCircle, SlotSquare, SlotTriangle,
++    SlotL1, SlotL2, SlotL3, SlotR1, SlotR2, SlotR3,
++    SlotUp, SlotDown, SlotLeft, SlotRight,
++    SlotLeftAnalogue, SlotRightAnalogue, SlotOptions, SlotTouchPad,
++    SlotCount
++};
++
++struct TrackedSlot {
++    const char* assetName;
++    const char* actionName;
++    std::uint16_t psCode;
++    const char* defaultIcon;
++    std::uint16_t defaultKbCode;
++    Object* psTex = nullptr;
++    std::int32_t psSerial = 0;
++};
++
++struct ActiveSlot {
++    std::string iconFile;
++    std::uint16_t kbCode = 0;
++    Object* kbTex = nullptr;
++};
++
++struct SwappedWidget {
++    Object* widget = nullptr;
++    std::int32_t serial = 0;
++    int slot = -1;
++    std::string overrideIcon;
++    double origW = 0.0;
++    double origH = 0.0;
++    bool sized = false;
++    bool warnedMiss = false;
++};
++
++struct VisualCodeEntry {
++    std::uint32_t index = 0;
++    std::int32_t psCode = 0;
++    int slot = -1;
++};
++
++struct IconEntry {
++    std::string file;
++    Object* tex = nullptr;
++    std::int32_t serial = 0;
++};
++
++bool initAttempted = false;
++bool prologuesVerified = false;
++bool effectiveInitialized = false;
++bool effectiveUseKbm = false;
++bool bindingsLoaded = false;
++std::string iconsDir;
++std::string inputIniPath;
++FILETIME lastIniWrite{};
++ULONGLONG lastIniSize = 0;
++ULONGLONG nextIniCheckTick = 0;
++ULONGLONG nextScanTick = 0;
++ULONGLONG nextDiscoveryTick = 0;
++const char* padScriptEnv = std::getenv("APS5_PAD_INPUT_FILE");
++FILETIME lastPadScriptWrite{};
++bool padHeaderInitialized = false;
++std::string lastPadHeader;
++ULONGLONG nextPadScriptTick = 0;
++
++Object *promptImageClass = nullptr, *promptHmqImageClass = nullptr, *promptButtonGuideClass = nullptr, *promptSetDesiredSize = nullptr;
++Object *promptLocalSize = nullptr, *promptSlateLibrary = nullptr, *promptGeometry = nullptr;
++
++std::array<TrackedSlot, SlotCount> slots{{
++    {"T_Icon_DS5_Cross",         "Cross",      0xE003, "keyboard_space.png",       0xE1F7},
++    {"T_Icon_Cross_BW",          "Cross",      0x0000, "keyboard_space.png",       0xE1F7},
++    {"T_Icon_DS5_Circle",        "Circle",     0xE002, "keyboard_escape.png",      0xE1FC},
++    {"T_Icon_DS5_Square",        "Square",     0xE000, "keyboard_f.png",           0xE1B2},
++    {"T_Icon_DS5_Triangle",      "Triangle",   0xE001, "keyboard_e.png",           0xE1B1},
++    {"T_Icon_DS5_L1",            "L1",         0xE004, "keyboard_shift.png",       0xE1F5},
++    {"T_Icon_DS5_L2",            "L2",         0xE005, "keyboard_ctrl.png",        0xE1EB},
++    {"T_Icon_DS5_L3",            "L3",         0xE020, "keyboard_v.png",           0xE1C2},
++    {"T_Icon_DS5_R1",            "R1",         0xE006, "mouse_right.png",          0xE204},
++    {"T_Icon_DS5_R2",            "R2",         0xE007, "mouse_left.png",           0xE203},
++    {"T_Icon_DS5_R3",            "R3",         0xE021, "keyboard_r.png",           0xE1BE},
++    {"T_Icon_DS5_Up",            "Up",         0xE010, "keyboard_arrow_up.png",    0xE1E5},
++    {"T_Icon_DS5_Down",          "Down",       0xE013, "keyboard_arrow_down.png",  0xE1E2},
++    {"T_Icon_DS5_Left",          "Left",       0xE012, "keyboard_arrow_left.png",  0xE1E3},
++    {"T_Icon_DS5_Right",         "Right",      0xE011, "keyboard_arrow_right.png", 0xE1E4},
++    {"T_Icon_DS5_Left_Analogue", "_LeftStick", 0x0000, "wasd.png",                 0x0000},
++    {"T_Icon_DS5_Right_Analogue","_RightStick",0xE008, "mouse_move.png",           0xE208},
++    {"T_Icon_DS5_Options",       "Options",    0xE019, "keyboard_escape.png",      0xE1FC},
++    {"T_Icon_DS5_Touch_Pad",     "TouchRight", 0xE018, "keyboard_tab.png",         0xE1F8},
++}};
++std::array<ActiveSlot, SlotCount> active{};
++std::vector<SwappedWidget> swapped{};
++std::unordered_map<std::string, IconEntry> loadedIcons;
++std::unordered_map<std::uintptr_t, std::string> pcOverrides;
++
++Object* visualsAsset = nullptr;
++std::int32_t visualsSerial = 0;
++std::vector<VisualCodeEntry> visualCodes;
++
++bool isValidObj(const Object* obj, std::int32_t serial = 0) {
++    if (!obj || !Readable(reinterpret_cast<std::uintptr_t>(obj), sizeof(Object))) return false;
++    if (!Readable(ObjectArray, sizeof(Chunks))) return false;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return false;
++    const auto& item = array->objects[idx / 65536][idx % 65536];
++    if (item.object != obj) return false;
++    if (serial != 0 && item.serial != serial) return false;
++    return (item.flags & 0x10200000) == 0;
++}
++
++std::int32_t serialOf(const Object* obj) {
++    if (!obj) return 0;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return 0;
++    return array->objects[idx / 65536][idx % 65536].serial;
++}
++
++void rootObject(Object* obj) {
++    if (!obj) return;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return;
++    auto& item = array->objects[idx / 65536][idx % 65536];
++    if (item.object == obj) {
++        InterlockedOr(reinterpret_cast<volatile LONG*>(&item.flags), 0x40000000);
++    }
++}
++
++std::string trim(std::string_view sv) {
++    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
++    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
++    return std::string(sv);
++}
++
++std::string lowerAscii(std::string_view sv) {
++    std::string out(sv);
++    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++    return out;
++}
++
++bool mapSourceToPrompt(std::string_view src, std::string& outIcon, std::uint16_t& outCode) {
++    const std::size_t colon = src.find(':');
++    if (colon == std::string_view::npos) return false;
++    const std::string kind = lowerAscii(trim(src.substr(0, colon)));
++    const std::string name = trim(src.substr(colon + 1));
++    const std::string lname = lowerAscii(name);
++    if (kind == "mouse") {
++        struct M { const char* k; const char* f; std::uint16_t c; };
++        static constexpr M table[] = {
++            {"left", "mouse_left.png", 0xE203}, {"right", "mouse_right.png", 0xE204},
++            {"middle", "mouse_scroll.png", 0xE205}, {"x1", "mouse_side_back.png", 0xE20D},
++            {"x2", "mouse_side_forward.png", 0xE20E},
++        };
++        for (const auto& e : table) if (lname == e.k) { outIcon = e.f; outCode = e.c; return true; }
++        return false;
++    }
++    if (kind != "key") return false;
++    if (lname.size() == 1 && lname[0] >= 'a' && lname[0] <= 'z') {
++        outIcon = std::string("keyboard_") + lname[0] + ".png";
++        outCode = static_cast<std::uint16_t>(0xE1AD + (lname[0] - 'a'));
++        return true;
++    }
++    if (lname.size() == 1 && lname[0] >= '0' && lname[0] <= '9') {
++        outIcon = std::string("keyboard_") + lname[0] + ".png";
++        const int digitOrder = (lname[0] == '0') ? 9 : (lname[0] - '1');
++        outCode = static_cast<std::uint16_t>(0xE1A3 + digitOrder);
++        return true;
++    }
++    if (lname.size() >= 2 && lname[0] == 'f') {
++        int fn = 0;
++        for (std::size_t i = 1; i < lname.size(); ++i) {
++            if (!std::isdigit(static_cast<unsigned char>(lname[i]))) { fn = 0; break; }
++            fn = fn * 10 + (lname[i] - '0');
++        }
++        if (fn >= 1 && fn <= 12) {
++            outIcon = "keyboard_f" + std::to_string(fn) + ".png";
++            outCode = 0;
++            return true;
++        }
++    }
++    if (lname.rfind("keypad ", 0) == 0 && lname.size() == 8 && lname[7] >= '0' && lname[7] <= '9') {
++        outIcon = std::string("keyboard_") + lname[7] + ".png";
++        outCode = static_cast<std::uint16_t>(0xE212 + (lname[7] - '0'));
++        return true;
++    }
++    struct K { const char* k; const char* f; std::uint16_t c; };
++    static constexpr K specials[] = {
++        {"space", "keyboard_space.png", 0xE1F7}, {"return", "keyboard_enter.png", 0xE1FB},
++        {"enter", "keyboard_enter.png", 0xE1FB}, {"escape", "keyboard_escape.png", 0xE1FC},
++        {"esc", "keyboard_escape.png", 0xE1FC}, {"tab", "keyboard_tab.png", 0xE1F8},
++        {"left shift", "keyboard_shift.png", 0xE1F5}, {"right shift", "keyboard_shift.png", 0xE1F6},
++        {"left ctrl", "keyboard_ctrl.png", 0xE1EB}, {"right ctrl", "keyboard_ctrl.png", 0xE1EC},
++        {"left alt", "keyboard_alt.png", 0xE1DF}, {"right alt", "keyboard_alt.png", 0xE1E0},
++        {"backspace", "keyboard_backspace.png", 0xE1E7}, {"capslock", "keyboard_capslock.png", 0xE1E8},
++        {"up", "keyboard_arrow_up.png", 0xE1E5}, {"down", "keyboard_arrow_down.png", 0xE1E2},
++        {"left", "keyboard_arrow_left.png", 0xE1E3}, {"right", "keyboard_arrow_right.png", 0xE1E4},
++        {"insert", "keyboard_insert.png", 0xE226}, {"delete", "keyboard_delete.png", 0xE223},
++        {"home", "keyboard_home.png", 0xE225}, {"end", "keyboard_end.png", 0xE224},
++        {"pageup", "keyboard_page_up.png", 0xE228}, {"pagedown", "keyboard_page_down.png", 0xE227},
++        {"keypad enter", "keyboard_numpad_enter.png", 0xE21D}, {"keypad +", "keyboard_numpad_plus.png", 0xE220},
++        {"keypad -", "keyboard_minus.png", 0xE21F}, {"keypad *", "keyboard_asterisk.png", 0xE222},
++        {"keypad /", "keyboard_slash_forward.png", 0xE221}, {"keypad .", "keyboard_period.png", 0xE21C},
++        {"-", "keyboard_minus.png", 0xE1ED}, {"=", "keyboard_equals.png", 0xE1EF},
++        {"[", "keyboard_bracket_open.png", 0xE1FA}, {"]", "keyboard_bracket_close.png", 0xE1E9},
++        {";", "keyboard_semicolon.png", 0xE1F4}, {"'", "keyboard_apostrophe.png", 0xE1E1},
++        {"`", "keyboard_tilde.png", 0xE1F2}, {"\\", "keyboard_slash_back.png", 0xE1E6},
++        {",", "keyboard_comma.png", 0xE1EA}, {".", "keyboard_period.png", 0xE1EE},
++        {"/", "keyboard_slash_forward.png", 0xE1F0},
++    };
++    for (const auto& e : specials) if (lname == e.k) { outIcon = e.f; outCode = e.c; return true; }
++    return false;
++}
++
++Object* textureForIcon(const std::string& filename) {
++    if (iconsDir.empty() || filename.empty()) return nullptr;
++    auto it = loadedIcons.find(filename);
++    if (it != loadedIcons.end()) {
++        if (it->second.tex && isValidObj(it->second.tex, it->second.serial)) return it->second.tex;
++    }
++    const std::string path = iconsDir + "/" + filename;
++    std::ifstream in(path, std::ios::binary | std::ios::ate);
++    if (!in) return nullptr;
++    const std::streamsize len = in.tellg();
++    if (len <= 8 || len > 4 * 1024 * 1024) return nullptr;
++    in.seekg(0);
++    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(len));
++    if (!in.read(reinterpret_cast<char*>(bytes.data()), len)) return nullptr;
++    Object* tex = reinterpret_cast<ImportBufferFn>(ImportBufferAsTexture)(bytes.data(), static_cast<std::int64_t>(bytes.size()));
++    if (!tex) return nullptr;
++    rootObject(tex);
++    loadedIcons[filename] = {filename, tex, serialOf(tex)};
++    return tex;
++}
++
++bool reloadBindingsIfChanged() {
++    if (inputIniPath.empty()) {
++        if (const char* env = std::getenv("SAROS_INPUT_FILE"); env && *env) {
++            inputIniPath = env;
++        } else {
++            char exePath[MAX_PATH]{};
++            if (GetModuleFileNameA(nullptr, exePath, MAX_PATH)) {
++                std::string p(exePath);
++                const std::size_t slash = p.find_last_of("\\/");
++                inputIniPath = (slash != std::string::npos ? p.substr(0, slash + 1) : "") + "anyps5-input.ini";
++            }
++        }
++    }
++    WIN32_FILE_ATTRIBUTE_DATA fad{};
++    if (!GetFileAttributesExA(inputIniPath.c_str(), GetFileExInfoStandard, &fad)) {
++        if (!bindingsLoaded) {
++            for (int i = 0; i < SlotCount; ++i) {
++                active[i].iconFile = slots[i].defaultIcon;
++                active[i].kbCode = slots[i].defaultKbCode;
++                active[i].kbTex = nullptr;
++            }
++            bindingsLoaded = true;
++            return true;
++        }
++        return false;
++    }
++    const ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
++    if (bindingsLoaded && fad.ftLastWriteTime.dwLowDateTime == lastIniWrite.dwLowDateTime &&
++        fad.ftLastWriteTime.dwHighDateTime == lastIniWrite.dwHighDateTime && sz == lastIniSize) {
++        return false;
++    }
++    lastIniWrite = fad.ftLastWriteTime;
++    lastIniSize = sz;
++    bindingsLoaded = true;
++
++    for (int i = 0; i < SlotCount; ++i) {
++        active[i].iconFile.clear();
++        active[i].kbCode = 0;
++        active[i].kbTex = nullptr;
++    }
++    std::string moveU, moveL, moveD, moveR;
++    std::ifstream in(inputIniPath);
++    std::string line;
++    while (std::getline(in, line)) {
++        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
++            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
++            line.erase(0, 3);
++        }
++        const std::size_t hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        const std::size_t eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string action = trim(std::string_view(line).substr(0, eq));
++        const std::string source = trim(std::string_view(line).substr(eq + 1));
++        if (action == "LeftStickUp" && moveU.empty()) moveU = lowerAscii(source);
++        else if (action == "LeftStickLeft" && moveL.empty()) moveL = lowerAscii(source);
++        else if (action == "LeftStickDown" && moveD.empty()) moveD = lowerAscii(source);
++        else if (action == "LeftStickRight" && moveR.empty()) moveR = lowerAscii(source);
++
++        for (int i = 0; i < SlotCount; ++i) {
++            if (active[i].iconFile.empty() && action == slots[i].actionName) {
++                std::string icon;
++                std::uint16_t code = 0;
++                if (mapSourceToPrompt(source, icon, code)) {
++                    active[i].iconFile = std::move(icon);
++                    active[i].kbCode = code;
++                }
++            }
++        }
++    }
++    if (moveU == "key:w" && moveL == "key:a" && moveD == "key:s" && moveR == "key:d") {
++        active[SlotLeftAnalogue].iconFile = "wasd.png";
++    } else if (moveU == "key:up" && moveL == "key:left" && moveD == "key:down" && moveR == "key:right") {
++        active[SlotLeftAnalogue].iconFile = "keyboard_arrows_all.png";
++    } else {
++        active[SlotLeftAnalogue].iconFile = (!moveU.empty() || !moveL.empty() || !moveD.empty() || !moveR.empty()) ? "keyboard.png" : "wasd.png";
++    }
++    active[SlotRightAnalogue].iconFile = "mouse_move.png";
++    active[SlotRightAnalogue].kbCode = 0xE208;
++    for (int i = 0; i < SlotCount; ++i) {
++        if (active[i].iconFile.empty()) {
++            active[i].iconFile = slots[i].defaultIcon;
++            active[i].kbCode = slots[i].defaultKbCode;
++        }
++        active[i].kbTex = nullptr;
++    }
++    std::fprintf(stderr, "[pc-prompts] loaded bindings from %s (Circle=%s Square=%s Cross=%s L1=%s R1=%s)\n",
++                 inputIniPath.c_str(), active[SlotCircle].iconFile.c_str(), active[SlotSquare].iconFile.c_str(),
++                 active[SlotCross].iconFile.c_str(), active[SlotL1].iconFile.c_str(), active[SlotR1].iconFile.c_str());
++    return true;
++}
++
++void pollPadScriptForControllerInput() {
++    if (!padScriptEnv || !*padScriptEnv) return;
++    const ULONGLONG now = GetTickCount64();
++    if (now < nextPadScriptTick) return;
++    nextPadScriptTick = now + 80;
++    WIN32_FILE_ATTRIBUTE_DATA fad{};
++    if (!GetFileAttributesExA(padScriptEnv, GetFileExInfoStandard, &fad)) {
++        if (!padHeaderInitialized) {
++            padHeaderInitialized = true;
++            lastPadHeader = "<missing>";
++        }
++        return;
++    }
++    if (padHeaderInitialized &&
++        fad.ftLastWriteTime.dwLowDateTime == lastPadScriptWrite.dwLowDateTime &&
++        fad.ftLastWriteTime.dwHighDateTime == lastPadScriptWrite.dwHighDateTime) {
++        return;
++    }
++    lastPadScriptWrite = fad.ftLastWriteTime;
++    std::ifstream in(padScriptEnv);
++    std::string headerLine;
++    if (!std::getline(in, headerLine)) return;
++    if (!padHeaderInitialized) {
++        padHeaderInitialized = true;
++        lastPadHeader = headerLine;
++        return;
++    }
++    if (headerLine != lastPadHeader) {
++        lastPadHeader = headerLine;
++        lastInputKbm.store(false, std::memory_order_release);
++    }
++}
++
++bool ensurePrologues() {
++    if (prologuesVerified) return true;
++    static constexpr std::array<std::uint8_t, 8> importHead{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56};
++    static constexpr std::array<std::uint8_t, 8> brushHead{0x48, 0x39, 0xb7, 0xa8, 0x01, 0x00, 0x00, 0x74};
++    if (!SarosNativeScale::executableSignatures().valid ||
++        !Readable(ImportBufferAsTexture, importHead.size()) || !Readable(SetBrushResource, brushHead.size()) ||
++        std::memcmp(reinterpret_cast<const void*>(ImportBufferAsTexture), importHead.data(), importHead.size()) != 0 ||
++        std::memcmp(reinterpret_cast<const void*>(SetBrushResource), brushHead.data(), brushHead.size()) != 0) {
++        return false;
++    }
++    prologuesVerified = true;
++    return true;
++}
++
++bool discoverAssets() {
++    if (!promptImageClass) promptImageClass = Find("Image", "", "Class");
++    if (!promptHmqImageClass) promptHmqImageClass = Find("HmqImage", "", "Class");
++    if (!promptButtonGuideClass) promptButtonGuideClass = Find("ButtonGuideWidget", "", "Class");
++    if (!promptSetDesiredSize) promptSetDesiredSize = Find("SetDesiredSizeOverride", "Image", "Function");
++    if (!promptLocalSize) promptLocalSize = Find("GetLocalSize", "SlateBlueprintLibrary", "Function");
++    if (!promptSlateLibrary) promptSlateLibrary = Find("Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary");
++    if (!promptGeometry) promptGeometry = Find("GetCachedGeometry", "Widget", "Function");
++    if (!promptImageClass && !promptHmqImageClass) return false;
++
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    if (!Readable(ObjectArray, sizeof(Chunks)) || !array->objects) return false;
++    for (std::int32_t i = 0; i < array->count; ++i) {
++        Object* obj = array->objects[i / 65536][i % 65536].object;
++        if (!obj || !obj->type || !Readable(reinterpret_cast<std::uintptr_t>(obj), sizeof(Object))) continue;
++        if (!visualsAsset && NameIs(obj, "DA_InputKeyVisuals")) {
++            visualsAsset = obj;
++            visualsSerial = serialOf(obj);
++            continue;
++        }
++        if (!NameIs(obj->type, "Texture2D")) continue;
++        for (int s = 0; s < SlotCount; ++s) {
++            if (!slots[s].psTex && NameIs(obj, slots[s].assetName)) {
++                slots[s].psTex = obj;
++                slots[s].psSerial = serialOf(obj);
++                rootObject(obj);
++            }
++        }
++    }
++    if (visualsAsset && Readable(reinterpret_cast<std::uintptr_t>(visualsAsset), 0x80)) {
++        const auto* assetBytes = reinterpret_cast<const std::uint8_t*>(visualsAsset);
++        std::uintptr_t dataPtr = 0;
++        std::int32_t num = 0, maxNum = 0;
++        std::memcpy(&dataPtr, assetBytes + 0x30, sizeof(dataPtr));
++        std::memcpy(&num, assetBytes + 0x38, sizeof(num));
++        std::memcpy(&maxNum, assetBytes + 0x3c, sizeof(maxNum));
++        if (dataPtr && num > 0 && num <= 512 && maxNum >= num && Readable(dataPtr, static_cast<std::size_t>(num) * 0x110)) {
++            if (visualCodes.empty()) {
++                for (std::int32_t i = 0; i < num; ++i) {
++                    std::int32_t code = 0;
++                    std::memcpy(&code, reinterpret_cast<const std::uint8_t*>(dataPtr) + static_cast<std::size_t>(i) * 0x110 + 0x20, sizeof(code));
++                    if (code >= 0xE000 && code <= 0xE0FF) {
++                        for (int s = 0; s < SlotCount; ++s) {
++                            if (slots[s].psCode && code == static_cast<std::int32_t>(slots[s].psCode)) {
++                                visualCodes.push_back({static_cast<std::uint32_t>(i), code, s});
++                                break;
++                            }
++                        }
++                    }
++                }
++                std::fprintf(stderr, "[pc-prompts] indexed %zu KeyVisuals codepoints\n", visualCodes.size());
++            }
++            for (const auto& vc : visualCodes) {
++                if (slots[vc.slot].psTex || static_cast<std::int32_t>(vc.index) >= num) continue;
++                std::int32_t objIdx = -1, objSer = 0;
++                const auto* softPtr = reinterpret_cast<const std::uint8_t*>(dataPtr) + static_cast<std::size_t>(vc.index) * 0x110 + 0x28;
++                std::memcpy(&objIdx, softPtr, sizeof(objIdx));
++                std::memcpy(&objSer, softPtr + 4, sizeof(objSer));
++                if (objIdx >= 0 && objIdx < array->count && objSer != 0) {
++                    const auto& item = array->objects[objIdx / 65536][objIdx % 65536];
++                    if (item.object && item.serial == objSer && (item.flags & 0x10200000) == 0 &&
++                        item.object->type && NameIs(item.object->type, "Texture2D")) {
++                        slots[vc.slot].psTex = item.object;
++                        slots[vc.slot].psSerial = objSer;
++                        rootObject(item.object);
++                        std::fprintf(stderr, "[pc-prompts] resolved %s from KeyVisuals -> %s\n",
++                                     slots[vc.slot].actionName, NameStr(item.object).c_str());
++                    }
++                }
++            }
++        }
++    }
++    for (int s = 0; s < SlotCount; ++s) {
++        if (slots[s].psTex) return true;
++    }
++    return false;
++}
++
++void syncVisualCodes(bool useKbm) {
++    if (!visualsAsset || visualCodes.empty() || !isValidObj(visualsAsset, visualsSerial)) return;
++    if (!Readable(reinterpret_cast<std::uintptr_t>(visualsAsset), 0x48)) return;
++    const auto* assetBytes = reinterpret_cast<const std::uint8_t*>(visualsAsset);
++    std::uintptr_t dataPtr = 0;
++    std::int32_t num = 0;
++    std::memcpy(&dataPtr, assetBytes + 0x30, sizeof(dataPtr));
++    std::memcpy(&num, assetBytes + 0x38, sizeof(num));
++    if (!dataPtr || num <= 0 || num > 512 || !Readable(dataPtr, static_cast<std::size_t>(num) * 0x110)) return;
++    for (const auto& vc : visualCodes) {
++        if (static_cast<std::int32_t>(vc.index) >= num) continue;
++        std::int32_t targetCode = vc.psCode;
++        if (useKbm && active[vc.slot].kbCode != 0) targetCode = static_cast<std::int32_t>(active[vc.slot].kbCode);
++        auto* codeAddr = reinterpret_cast<std::uint8_t*>(dataPtr) + static_cast<std::size_t>(vc.index) * 0x110 + 0x20;
++        std::int32_t current = 0;
++        std::memcpy(&current, codeAddr, sizeof(current));
++        if (current != targetCode) std::memcpy(codeAddr, &targetCode, sizeof(targetCode));
++    }
++}
++
++void collectPcMenuOverrides() {
++    if (!pcMenu || !isValidObj(pcMenu)) return;
++    if (pcBackGuide && isValidObj(pcBackGuide)) {
++        if (Object* backImg = field(pcBackGuide, 0x388)) {
++            pcOverrides[reinterpret_cast<std::uintptr_t>(backImg)] = "keyboard_escape.png";
++        }
++    }
++    Object* overlayContent = field(pcMenu, SettingsOverlayContent);
++    Object* btnGuides = field(pcMenu, SettingsButtonGuides);
++    Object* tabGroup = field(pcMenu, SettingsTabGroup);
++    Object* tabBox = (tabGroup && isValidObj(tabGroup)) ? field(tabGroup, TabGroupTabsBox) : nullptr;
++    walkWidgets(pcMenu, 0, [&](Object* w, int) {
++        if (w == overlayContent || w == btnGuides || w == pcBackGuide || w == tabBox) return false;
++        if ((promptImageClass && isA(w, promptImageClass)) || (promptHmqImageClass && isA(w, promptHmqImageClass))) {
++            Object* res = field(w, ImageResourceOffset);
++            if (res == slots[SlotL1].psTex || (active[SlotL1].kbTex && res == active[SlotL1].kbTex)) {
++                pcOverrides[reinterpret_cast<std::uintptr_t>(w)] = "keyboard_q.png";
++            } else if (res == slots[SlotR1].psTex || (active[SlotR1].kbTex && res == active[SlotR1].kbTex)) {
++                pcOverrides[reinterpret_cast<std::uintptr_t>(w)] = "keyboard_e.png";
++            }
++        }
++        return true;
++    });
++}
++
++int findSlotByPsTex(Object* tex) {
++    if (!tex) return -1;
++    for (int s = 0; s < SlotCount; ++s) {
++        if (slots[s].psTex == tex) return s;
++    }
++    return -1;
++}
++
++bool isOurKbTex(Object* tex) {
++    if (!tex) return false;
++    for (const auto& [_, entry] : loadedIcons) {
++        if (entry.tex == tex) return true;
++    }
++    return false;
++}
++
++SwappedWidget* findOrTrackWidget(Object* img, int slot) {
++    for (auto& sw : swapped) {
++        if (sw.widget == img) {
++            if (slot >= 0) sw.slot = slot;
++            return &sw;
++        }
++    }
++    if (slot < 0) return nullptr;
++    SwappedWidget entry{};
++    entry.widget = img;
++    entry.serial = serialOf(img);
++    entry.slot = slot;
++    swapped.push_back(entry);
++    return &swapped.back();
++}
++
++void applyWidgetPrompt(SwappedWidget& sw, bool useKbm) {
++    Object* img = sw.widget;
++    if (!isValidObj(img, sw.serial)) return;
++    if (sw.slot < 0 || sw.slot >= SlotCount || !isValidObj(slots[sw.slot].psTex, slots[sw.slot].psSerial)) return;
++    if (!Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) return;
++    Object* currentRes = field(img, ImageResourceOffset);
++    if (currentRes != slots[sw.slot].psTex && !isOurKbTex(currentRes)) {
++        return; // Widget now displays an unrelated non-prompt texture.
++    }
++
++    std::string wantedIcon = active[sw.slot].iconFile;
++    if (auto oit = pcOverrides.find(reinterpret_cast<std::uintptr_t>(img)); oit != pcOverrides.end()) {
++        sw.overrideIcon = oit->second;
++        wantedIcon = oit->second;
++    } else {
++        sw.overrideIcon.clear();
++    }
++
++    Object* targetTex = slots[sw.slot].psTex;
++    if (useKbm) {
++        if (sw.overrideIcon.empty() && active[sw.slot].kbTex && isValidObj(active[sw.slot].kbTex)) {
++            targetTex = active[sw.slot].kbTex;
++        } else {
++            Object* loaded = textureForIcon(wantedIcon);
++            if (!loaded) {
++                if (!sw.warnedMiss) {
++                    sw.warnedMiss = true;
++                    std::fprintf(stderr, "[pc-prompts] missing icon texture for %s (%s)\n",
++                                 slots[sw.slot].assetName, wantedIcon.c_str());
++                }
++                return;
++            }
++            if (sw.overrideIcon.empty()) active[sw.slot].kbTex = loaded;
++            targetTex = loaded;
++        }
++    }
++
++    if (currentRes != targetTex) {
++        reinterpret_cast<SetResourceFn>(SetBrushResource)(img, targetTex);
++    }
++
++    if (promptSetDesiredSize && promptLocalSize && promptSlateLibrary && promptGeometry) {
++        static std::array<bool, SlotCount> loggedSlotSize{};
++        if (!sw.sized) {
++            struct { Geometry geom; Point size; } ls{};
++            Call(img, promptGeometry, &ls.geom);
++            Call(promptSlateLibrary, promptLocalSize, &ls);
++            if (ls.size.y > 4.0 && ls.size.y < 256.0 && ls.size.x > 4.0) {
++                if (!loggedSlotSize[sw.slot]) {
++                    loggedSlotSize[sw.slot] = true;
++                    std::fprintf(stderr, "[pc-prompts] slot %s localSize=%.1fx%.1f\n",
++                                 slots[sw.slot].assetName, ls.size.x, ls.size.y);
++                }
++                if (useKbm && ls.size.x > ls.size.y * 1.25) {
++                    sw.origW = ls.size.x;
++                    sw.origH = ls.size.y;
++                    sw.sized = true;
++                    Point square{sw.origH, sw.origH};
++                    Call(img, promptSetDesiredSize, &square);
++                }
++            }
++        } else {
++            Point targetSize = useKbm ? Point{sw.origH, sw.origH} : Point{sw.origW, sw.origH};
++            Call(img, promptSetDesiredSize, &targetSize);
++        }
++    }
++}
++
++int refreshAllPrompts(bool useKbm, bool fullObjectScan) {
++    if (!ensurePrologues()) return 0;
++    if (pcMenu) collectPcMenuOverrides();
++
++    int updated = 0;
++    if (fullObjectScan && Readable(ObjectArray, sizeof(Chunks))) {
++        const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++        for (std::int32_t i = 0; i < array->count; ++i) {
++            Object* obj = array->objects[i / 65536][i % 65536].object;
++            if (!obj || !obj->type || !Readable(reinterpret_cast<std::uintptr_t>(obj), ImageResourceOffset + sizeof(Object*))) continue;
++            if (promptButtonGuideClass && isA(obj, promptButtonGuideClass) && Readable(reinterpret_cast<std::uintptr_t>(obj), 0x390)) {
++                Object* img = field(obj, 0x388);
++                if (img && Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) {
++                    Object* res = field(img, ImageResourceOffset);
++                    if (res && findSlotByPsTex(res) < 0 && !isOurKbTex(res) && res->type) {
++                        static std::vector<Object*> loggedUnknown;
++                        if (std::find(loggedUnknown.begin(), loggedUnknown.end(), res) == loggedUnknown.end() && loggedUnknown.size() < 16) {
++                            loggedUnknown.push_back(res);
++                            std::fprintf(stderr, "[pc-prompts] unseen ButtonGuide tex=%s type=%s on %s\n",
++                                         NameStr(res).c_str(), NameStr(res->type).c_str(), NameStr(obj).c_str());
++                        }
++                    }
++                }
++            }
++            if (!((promptImageClass && isA(obj, promptImageClass)) || (promptHmqImageClass && isA(obj, promptHmqImageClass)))) continue;
++            Object* res = field(obj, ImageResourceOffset);
++            const int slot = findSlotByPsTex(res);
++            if (slot >= 0) {
++                findOrTrackWidget(obj, slot);
++            }
++        }
++    }
++
++    for (std::size_t idx = 0; idx < swapped.size();) {
++        if (!isValidObj(swapped[idx].widget, swapped[idx].serial)) {
++            swapped[idx] = std::move(swapped.back());
++            swapped.pop_back();
++            continue;
++        }
++        applyWidgetPrompt(swapped[idx], useKbm);
++        ++updated;
++        ++idx;
++    }
++
++    syncVisualCodes(useKbm);
++    return updated;
++}
++
++void tick() {
++    if (iconsDir.empty()) {
++        if (initAttempted) return;
++        initAttempted = true;
++        const char* dir = std::getenv("SAROS_PROMPT_ICONS_DIR");
++        if (!dir || !*dir) return;
++        iconsDir = dir;
++        if (!ensurePrologues()) {
++            std::fprintf(stderr, "[pc-prompts] disabled: unsupported game signatures\n");
++            iconsDir.clear();
++            return;
++        }
++        reloadBindingsIfChanged();
++        std::fprintf(stderr, "[pc-prompts] initialized dir=%s mode=%d kbm=%d\n",
++                     iconsDir.c_str(), requestedPromptMode.load(), lastInputKbm.load() ? 1 : 0);
++    }
++
++    const ULONGLONG now = GetTickCount64();
++    pollPadScriptForControllerInput();
++
++    int foundCount = 0;
++    for (int s = 0; s < SlotCount; ++s) if (slots[s].psTex) ++foundCount;
++    const bool forced = promptForceRefresh;
++    promptForceRefresh = false;
++
++    if (foundCount == 0) {
++        if (!forced && now < nextDiscoveryTick) return;
++        nextDiscoveryTick = now + 500;
++        if (!discoverAssets()) return;
++    } else if ((foundCount < SlotCount || !visualsAsset) && (forced || now >= nextDiscoveryTick)) {
++        nextDiscoveryTick = now + 1000;
++        discoverAssets();
++    }
++
++    bool bindingsChanged = false;
++    if (now >= nextIniCheckTick) {
++        nextIniCheckTick = now + 250;
++        bindingsChanged = reloadBindingsIfChanged();
++    }
++
++    const int mode = requestedPromptMode.load(std::memory_order_acquire);
++    const bool wantedKbm = (mode == 1) ? true : (mode == 2) ? false : lastInputKbm.load(std::memory_order_acquire);
++    const bool modeFlipped = !effectiveInitialized || (wantedKbm != effectiveUseKbm);
++    const bool periodic = now >= nextScanTick;
++
++    if (modeFlipped || bindingsChanged || forced || periodic) {
++        nextScanTick = now + 150;
++        effectiveInitialized = true;
++        effectiveUseKbm = wantedKbm;
++        const int touched = refreshAllPrompts(wantedKbm, true);
++        if (modeFlipped || bindingsChanged) {
++            std::fprintf(stderr, "[pc-prompts] active=%s (mode=%d touched=%d)%s\n",
++                         wantedKbm ? "keyboard-mouse" : "controller", mode, touched,
++                         bindingsChanged ? " [bindings-reloaded]" : "");
++        }
++    }
++}
++
++} // namespace Prompts
++
++void clearPromptPcOverrides() {
++    Prompts::pcOverrides.clear();
++}
++
++} // namespace
++
++namespace GameUi {
++void NotifyInputSource(bool keyboardMouse) {
++    lastInputKbm.store(keyboardMouse, std::memory_order_release);
++}
++void TickPrompts() {
++    Prompts::tick();
++}
 +}
 diff --git a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
 index 3111e63..79a3c90 100644
@@ -1842,7 +2622,7 @@ index 4e876ba..28c6049 100644
  
  void MouseInput::UpdateCapture(bool allowed) {
 diff --git a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
-index 63901ae..6b9222d 100644
+index 63901ae..9ef543a 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
 @@ -13,6 +13,7 @@
@@ -1853,7 +2633,62 @@ index 63901ae..6b9222d 100644
  #include "prx/libSceVideoOut/include/PadInput.hpp"
  #include "prx/libSceVideoOut/include/DualSenseStatus.hpp"
  #include "prx/libScePad/include/PadTriggerEffect.hpp"
-@@ -613,6 +614,8 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
+@@ -92,6 +93,38 @@ bool capturePadMouseOnFocus() {
+     return !ignoreWindowInput() && setting != nullptr && std::string_view(setting) == "1";
+ }
+ 
++void notifyControllerInput(const SDL_Event& event) {
++    if (event.type == SDL_CONTROLLERBUTTONDOWN) {
++        GameUi::NotifyInputSource(false);
++    } else if (event.type == SDL_CONTROLLERAXISMOTION) {
++        const auto axis = event.caxis.axis;
++        if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
++            if (event.caxis.value > 6000) GameUi::NotifyInputSource(false);
++        } else if (std::abs(static_cast<int>(event.caxis.value)) > 10000) {
++            GameUi::NotifyInputSource(false);
++        }
++    }
++}
++
++void notifyKeyboardMouseInput(const SDL_Event& event) {
++    if (event.type == SDL_KEYDOWN) {
++        if (!event.key.repeat) GameUi::NotifyInputSource(true);
++    } else if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEWHEEL) {
++        GameUi::NotifyInputSource(true);
++    } else if (event.type == SDL_MOUSEMOTION) {
++        static int motionAccum = 0;
++        static Uint32 lastMotionTick = 0;
++        const Uint32 now = event.motion.timestamp;
++        if (now - lastMotionTick > 300) motionAccum = 0;
++        lastMotionTick = now;
++        motionAccum += std::abs(event.motion.xrel) + std::abs(event.motion.yrel);
++        if (motionAccum >= 24) {
++            motionAccum = 0;
++            GameUi::NotifyInputSource(true);
++        }
++    }
++}
++
+ }
+ 
+ PadInput::PadInput() : PadInput(Pad::LoadInputMapping(appTitleId())) {
+@@ -539,6 +572,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+     }
+     if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP ||
+         event.type == SDL_CONTROLLERAXISMOTION || event.type == SDL_CONTROLLERDEVICEREMAPPED) {
++        notifyControllerInput(event);
+         SDL_JoystickID which = -1;
+         if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP) which = event.cbutton.which;
+         else if (event.type == SDL_CONTROLLERAXISMOTION) which = event.caxis.which;
+@@ -566,6 +600,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+     if (!input || ignoreWindowInput()) return;
+     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
+     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
++    notifyKeyboardMouseInput(event);
+     if (SarosMenuCursor::HandleEvent(event, window.Handle())) return;
+     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
+     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
+@@ -613,6 +648,8 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
  
  void PadInput::Update(const DisplayWindow& window) {
      applyMappingSnapshot();
@@ -1862,7 +2697,7 @@ index 63901ae..6b9222d 100644
      if (!hostFocusSynced && window.Handle() != nullptr) {
          hostFocusSynced = true;
          HostVolume volume;
-@@ -649,7 +652,9 @@ void PadInput::Update(const DisplayWindow& window) {
+@@ -649,7 +686,9 @@ void PadInput::Update(const DisplayWindow& window) {
      const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
      const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
      const bool captureChanged = std::exchange(padCaptured, captured) != captured;
@@ -1873,7 +2708,7 @@ index 63901ae..6b9222d 100644
          publish(window.FrameNumber(), 0);
      }
      for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
-@@ -690,7 +695,14 @@ void PadInput::publish(std::uint64_t frame, int slot) {
+@@ -690,7 +729,14 @@ void PadInput::publish(std::uint64_t frame, int slot) {
      if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
      if (slot == 0) {
          const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
@@ -1890,7 +2725,7 @@ index 63901ae..6b9222d 100644
          if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
      } else {
 diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
-index bf9c8e5..6b5092c 100644
+index bf9c8e5..7be7321 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 @@ -1,6 +1,7 @@
@@ -1901,15 +2736,20 @@ index bf9c8e5..6b5092c 100644
  
  #ifdef _WIN32
  #include "prx/libc/include/General.hpp"
-@@ -80,6 +81,7 @@ struct State {
+@@ -79,7 +80,12 @@ struct State {
+     unsigned held = 0;
      int cursorX = 0;
      int cursorY = 0;
++    int promptLastX = -1;
++    int promptLastY = -1;
++    int promptMoveAccum = 0;
++    ULONGLONG promptMoveUntil = 0;
      bool trace = false;
 +    bool usePointer = false;
  };
  
  inline State& state() {
-@@ -94,6 +96,7 @@ T guest(std::uintptr_t address) {
+@@ -94,6 +100,7 @@ T guest(std::uintptr_t address) {
  
  inline void release(void* slate) {
      auto& s = state();
@@ -1917,7 +2757,7 @@ index bf9c8e5..6b5092c 100644
      for (int button = 0; button != 3; ++button) {
          if ((s.held & (1u << button)) == 0) continue;
          guest<UpFunction>(OnMouseUp)(slate, button, -1.0, -1.0);
-@@ -114,9 +117,11 @@ inline bool viewportWantsPointer() {
+@@ -114,9 +121,11 @@ inline bool viewportWantsPointer() {
          if (viewport == nullptr || *reinterpret_cast<const void* const*>(viewport) != guest<const void*>(GameViewportTable)) continue;
          const auto capture = static_cast<CaptureMode>(viewport[MouseCaptureModeOffset]);
          const auto* world = *reinterpret_cast<const void* const*>(context + WorldOffset);
@@ -1930,17 +2770,18 @@ index bf9c8e5..6b5092c 100644
      }
      return true;
  }
-@@ -135,7 +140,9 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -135,7 +144,10 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
      guest<PollFunction>(PollInput)(platform, deltaSeconds);
      auto& s = state();
      if (!s.installed.load(std::memory_order_acquire)) return;
++    GameUi::TickPrompts();
 +    if (!s.usePointer) { viewportWantsPointer(); return; }
      updatePointerMode();
 +    GameUi::TickMenu();
      std::array<MouseEvent, 64> events;
      std::size_t count = 0;
      {
-@@ -167,6 +174,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -167,6 +179,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
              release(slate);
              continue;
          }
@@ -1954,7 +2795,7 @@ index bf9c8e5..6b5092c 100644
          if (s.cursorX != event.x || s.cursorY != event.y || event.type == EventType::Move) {
              s.cursorX = event.x;
              s.cursorY = event.y;
-@@ -194,7 +208,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -194,7 +213,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
  
  inline bool APS5_VABI attached(const void* platform) {
      auto& s = state();
@@ -1963,19 +2804,21 @@ index bf9c8e5..6b5092c 100644
             guest<AttachedFunction>(MouseAttached)(platform);
  }
  
-@@ -213,8 +227,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
+@@ -213,8 +232,12 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
  inline bool Initialize() {
      static const bool installed = [] {
          const char* option = std::getenv("SAROS_MENU_CURSOR");
 -        if (option == nullptr || std::string_view(option) != "1" || std::getenv("APS5_NO_PAD_INPUT") != nullptr) return false;
 +        const bool pointer = option && std::string_view(option) == "1";
-+        if ((!pointer && !std::getenv("SAROS_CAMERA_FOV") && !std::getenv("SAROS_DISABLE_CAMERA_SHAKE")) || std::getenv("APS5_NO_PAD_INPUT")) return false;
++        const char* promptDir = std::getenv("SAROS_PROMPT_ICONS_DIR");
++        const bool prompts = promptDir && *promptDir;
++        if ((!pointer && !prompts && !std::getenv("SAROS_CAMERA_FOV") && !std::getenv("SAROS_DISABLE_CAMERA_SHAKE")) || std::getenv("APS5_NO_PAD_INPUT")) return false;
          auto& s = state();
 +        s.usePointer = pointer;
          s.base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
          if (s.base == 0) return false;
          std::array hooks{
-@@ -255,7 +271,7 @@ inline bool Initialize() {
+@@ -255,7 +278,7 @@ inline bool Initialize() {
  }
  
  inline bool Active() {
@@ -1984,7 +2827,7 @@ index bf9c8e5..6b5092c 100644
  }
  
  inline bool PointerMode() {
-@@ -266,53 +282,44 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
+@@ -266,53 +289,61 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
      if (Active()) state().extent.store((std::uint64_t{width} << 32) | height, std::memory_order_relaxed);
  }
  
@@ -2006,10 +2849,29 @@ index bf9c8e5..6b5092c 100644
 -            break;
 -        case SDL_MOUSEMOTION:
 -            if (event.motion.windowID != windowId) return false;
--            input.type = EventType::Move;
++    POINT point{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
++    switch (message) {
++        case WM_SETCURSOR:
++            if (LOWORD(lp) != HTCLIENT) return false;
++            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
++            return true;
++        case WM_MOUSEMOVE: {
++            const ULONGLONG now = GetTickCount64();
++            if (now > s.promptMoveUntil || s.promptLastX < 0) s.promptMoveAccum = 0;
++            if (s.promptLastX >= 0) {
++                s.promptMoveAccum += std::abs(point.x - s.promptLastX) + std::abs(point.y - s.promptLastY);
++            }
++            s.promptLastX = point.x;
++            s.promptLastY = point.y;
++            s.promptMoveUntil = now + 300;
++            if (s.promptMoveAccum >= 20) {
++                s.promptMoveAccum = 0;
++                GameUi::NotifyInputSource(true);
++            }
+             input.type = EventType::Move;
 -            x = event.motion.x;
 -            y = event.motion.y;
--            break;
+             break;
 -        case SDL_MOUSEBUTTONDOWN:
 -        case SDL_MOUSEBUTTONUP:
 -            if (event.button.windowID != windowId) return false;
@@ -2022,24 +2884,20 @@ index bf9c8e5..6b5092c 100644
 -            }
 -            x = event.button.x;
 -            y = event.button.y;
-+    POINT point{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-+    switch (message) {
-+        case WM_SETCURSOR:
-+            if (LOWORD(lp) != HTCLIENT) return false;
-+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
-+            return true;
-+        case WM_MOUSEMOVE: input.type = EventType::Move; break;
++        }
 +        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
 +        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
 +        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
 +            input.type = message == WM_LBUTTONUP || message == WM_MBUTTONUP || message == WM_RBUTTONUP ?
 +                         EventType::Up : EventType::Down;
++            if (input.type == EventType::Down) GameUi::NotifyInputSource(true);
 +            input.button = message >= WM_MBUTTONDOWN ? 1 : message >= WM_RBUTTONDOWN ? 2 : 0;
              break;
 -        case SDL_MOUSEWHEEL:
 -            if (event.wheel.windowID != windowId) return false;
 +        case WM_MOUSEWHEEL:
 +            if (!ScreenToClient(hwnd, &point)) return false;
++            GameUi::NotifyInputSource(true);
              input.type = EventType::Wheel;
 -            input.wheel = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.preciseY : event.wheel.preciseY;
 -            SDL_GetMouseState(&x, &y);
@@ -2065,7 +2923,7 @@ index bf9c8e5..6b5092c 100644
          if (width == 0 || height == 0 || windowWidth <= 0 || windowHeight <= 0) return true;
          const auto scale = std::min(double(windowWidth) / width, double(windowHeight) / height);
          const auto presentedWidth = static_cast<int>(width * scale);
-@@ -338,7 +345,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+@@ -338,7 +369,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
          s.pending = 1;
          s.events[0] = {EventType::Release, 0, 0};
      }

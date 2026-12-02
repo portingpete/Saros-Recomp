@@ -54,7 +54,7 @@ def game_window(exe):
 TABS, ROWS = 5, 32
 TITLE_UNITS, TAB_UNITS = 48, 32
 LABEL_UNITS, VALUE_UNITS, DESC_UNITS = 64, 64, 256
-HEADER = struct.Struct("<11i")
+HEADER = struct.Struct("<12i")
 ROW_HEADER = struct.Struct("<3i")
 HEADER_TITLE_OFFSET = HEADER.size
 TAB_NAMES_OFFSET = HEADER_TITLE_OFFSET + TITLE_UNITS * 2
@@ -66,6 +66,8 @@ KIND_ENUM = 0
 KIND_ACTION = 1
 KIND_SLIDER = 2
 SLIDERS = {"fov"}
+LIVE_CHANNEL = {"fov", "prompts"}
+PROMPT_MODES = {"default": 0, "keyboard": 1, "controller": 2}
 FLAG_MODIFIED = 1
 FLAG_RESTART = 2
 
@@ -99,7 +101,7 @@ DESCRIPTIONS = {
     "lens_flare": "Toggle bright light source lens flare streaks.",
     "mouse_look": "Choose direct mouse camera rotation or virtual right-stick emulation.",
     "mouse_sensitivity": "Scale mouse camera look speed relative to your input configuration.",
-    "prompts": "Choose whether on-screen button prompts show keyboard and mouse icons or PlayStation controller icons.",
+    "prompts": "Choose whether on-screen button prompts switch automatically between keyboard/mouse and controller input, or stay locked to one device.",
 }
 
 OPTIONS = {o.key: o for o in pc_settings.OPTIONS}
@@ -132,7 +134,7 @@ class Menu:
             return label, choices, value, True, False
         option = OPTIONS[key]
         value = pc_settings.load(self.kit)[option.section, key]
-        restart = False if key in SLIDERS else (not pc_settings.is_live(option) or key == "frame_limit")
+        restart = False if key in LIVE_CHANNEL else (not pc_settings.is_live(option) or key == "frame_limit")
         modified = value != option.default
         return option.label, option.choices, value, restart, modified
 
@@ -353,8 +355,10 @@ def watch(kit, play, stop, size, channel):
             state = 1
             header_title, tab_names, active_tab, rows = menu.view()
             error_title = f"Could not apply setting: {error}"
-        fov_val = pc_settings.load(kit)["graphics", "fov"]
+        loaded = pc_settings.load(kit)
+        fov_val = loaded["graphics", "fov"]
         live_fov = 0 if fov_val == "default" else int(fov_val)
+        live_prompt_mode = PROMPT_MODES.get(loaded["input", "prompts"], 0)
         if state:
             if error_title:
                 header_title = "COULD NOT APPLY SETTING"
@@ -375,9 +379,9 @@ def watch(kit, play, stop, size, channel):
                 channel[v_off:d_off] = _encode_utf16(value, VALUE_UNITS)
                 channel[d_off:d_off + DESC_UNITS * 2] = _encode_utf16(desc, DESC_UNITS)
             sel = max(0, min(menu.selection, len(rows) - 1)) if rows else 0
-            struct.pack_into("<6i", channel, 20, len(rows), state, sel, len(tab_names), active_tab, live_fov)
+            struct.pack_into("<7i", channel, 20, len(rows), state, sel, len(tab_names), active_tab, live_fov, live_prompt_mode)
         else:
-            struct.pack_into("<6i", channel, 20, 0, 0, 0, 0, 0, live_fov)
+            struct.pack_into("<7i", channel, 20, 0, 0, 0, 0, 0, live_fov, live_prompt_mode)
         # Publish last. The game holds off sending another command until it consumes this response.
         struct.pack_into("<i", channel, 16, sequence)
         handled = sequence

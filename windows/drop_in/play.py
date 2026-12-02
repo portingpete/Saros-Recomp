@@ -548,7 +548,11 @@ def run_game(args, source, game, workspace, in_place):
     if os.environ.get("SAROS_PC_TIMING_CHECK") == "1":
         environment["SAROS_PC_TIMING_CHECK"] = "1"
     mouse_enabled = "1" if aim == "mouse" else "0"
-    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR="1")
+    prompt_mode = {"default": "auto", "keyboard": "keyboard", "controller": "controller"}.get(chosen["input", "prompts"], "auto")
+    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR="1",
+                       SAROS_PROMPT_ICONS_DIR=str(HERE / "prompt_icons"),
+                       SAROS_PROMPT_MODE=prompt_mode,
+                       SAROS_INPUT_FILE=str(controls))
     for variable, relative in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming"),
                                ("USERPROFILE", "Profile"), ("TEMP", "Temp"), ("TMP", "Temp")):
         folder = workspace / "state" / relative
