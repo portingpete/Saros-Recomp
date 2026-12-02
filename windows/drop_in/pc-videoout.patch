@@ -167,10 +167,10 @@ index ccfb26a..9fdd3a0 100644
          return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..a561e77
+index 0000000..0c29315
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,1415 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -206,12 +206,29 @@ index 0000000..a561e77
 +constexpr std::size_t SlotProcessEvent = 80;
 +constexpr std::size_t SlotConstruct = 121;
 +constexpr std::size_t SlotDestruct = 122;
++constexpr std::size_t ScreenPageOverlay = 0x418;
 +constexpr std::size_t ScreenMainOverlay = 0x420;
 +constexpr std::size_t ScreenButtons = 0x438;
 +constexpr std::size_t ScreenResume = 0x440;
++constexpr std::size_t ScreenPageSettings = 0x590;
++constexpr std::size_t MenuBackGuide = 0x398;
++constexpr std::size_t SettingsOverlayContent = 0x3b0;
++constexpr std::size_t SettingsTabGroup = 0x3b8;
++constexpr std::size_t SettingsButtonGuides = 0x3c0;
++constexpr std::size_t SettingsResetGuide = 0x3c8;
++constexpr std::size_t PageSettingsBox = 0x420;
++constexpr std::size_t PageSettingName = 0x428;
++constexpr std::size_t PageOverlayInfo = 0x430;
++constexpr std::size_t TabGroupTabsBox = 0x3e0;
 +constexpr std::size_t ButtonText = 0x408;
 +constexpr std::size_t ButtonTitle = 0x448;
 +constexpr std::size_t ButtonFocused = 0x464;
++constexpr std::size_t SettingModified = 0x468;
++constexpr std::size_t EnumValueText = 0x4b0;
++constexpr std::size_t EnumLeftText = 0x4b8;
++constexpr std::size_t EnumLeftImage = 0x4c0;
++constexpr std::size_t EnumRightText = 0x4c8;
++constexpr std::size_t EnumRightImage = 0x4d0;
 +constexpr std::uint32_t PadCross = 0x4000;
 +
 +struct Object {
@@ -257,10 +274,11 @@ index 0000000..a561e77
 +
 +Method originalConstruct = nullptr;
 +Method originalDestruct = nullptr;
-+Object* functionCreate = nullptr;
-+Object* functionAddChild = nullptr;
-+Object* functionSetText = nullptr;
-+Object* functionToText = nullptr;
++Object *functionCreate = nullptr;
++Object *functionAddChild = nullptr;
++Object *functionSetText = nullptr;
++Object *functionRichSetText = nullptr;
++Object *functionToText = nullptr;
 +Object* widgetLibrary = nullptr;
 +Object* textLibrary = nullptr;
 +std::mutex buttonsMutex;
@@ -278,6 +296,7 @@ index 0000000..a561e77
 +struct Geometry { alignas(8) std::uint8_t data[56]; };
 +void Call(Object*, Object*, void*);
 +Object* field(Object* o, std::size_t offset) {
++    if (!o) return nullptr;
 +    return *reinterpret_cast<Object**>(reinterpret_cast<std::uint8_t*>(o) + offset);
 +}
 +bool widgetFlag(Object* widget, Object* fn) {
@@ -298,6 +317,7 @@ index 0000000..a561e77
 +}
 +
 +bool NameIs(const Object* object, std::string_view wanted) {
++    if (!object) return false;
 +    const auto* blocks = reinterpret_cast<const std::uint8_t* const*>(NameBlocks);
 +    const std::uint8_t* block = blocks[object->name >> 16];
 +    if (block == nullptr) return false;
@@ -306,6 +326,18 @@ index 0000000..a561e77
 +    std::memcpy(&header, entry, sizeof(header));
 +    if ((header & 1u) != 0 || static_cast<std::size_t>(header >> 6) != wanted.size()) return false;
 +    return std::memcmp(entry + 2, wanted.data(), wanted.size()) == 0;
++}
++
++std::string NameStr(const Object* object) {
++    if (!object) return "(null)";
++    const auto* blocks = reinterpret_cast<const std::uint8_t* const*>(NameBlocks);
++    const std::uint8_t* block = blocks[object->name >> 16];
++    if (!block) return "(bad-block)";
++    const std::uint8_t* entry = block + static_cast<std::size_t>(object->name & 0xffffu) * 2;
++    std::uint16_t header = 0;
++    std::memcpy(&header, entry, sizeof(header));
++    if ((header & 1u) != 0) return "(wide)";
++    return std::string(reinterpret_cast<const char*>(entry + 2), static_cast<std::size_t>(header >> 6));
 +}
 +
 +Object* Find(std::string_view name, std::string_view outer, std::string_view type) {
@@ -327,6 +359,8 @@ index 0000000..a561e77
 +    Object* create = Find("Create", "WidgetBlueprintLibrary", "Function");
 +    Object* addChild = Find("AddChild", "PanelWidget", "Function");
 +    Object* setText = Find("SetText", "HmqTextBlock", "Function");
++    Object* richSetText = Find("SetText", "HmqRichTextBlock", "Function");
++    if (!richSetText) richSetText = Find("SetText", "RichTextBlock", "Function");
 +    Object* toText = Find("Conv_StringToText", "KismetTextLibrary", "Function");
 +    widgetLibrary = Find("Default__WidgetBlueprintLibrary", "", "WidgetBlueprintLibrary");
 +    textLibrary = Find("Default__KismetTextLibrary", "", "KismetTextLibrary");
@@ -337,6 +371,7 @@ index 0000000..a561e77
 +    }
 +    functionAddChild = addChild;
 +    functionSetText = setText;
++    functionRichSetText = richSetText;
 +    functionToText = toText;
 +    functionCreate = create;
 +    return true;
@@ -381,13 +416,33 @@ index 0000000..a561e77
 +    return add.slot ? button : nullptr;
 +}
 +
-+enum Command { Select = 1, Back, BindKey, BindMouse, Open = 6 };
-+constexpr int RowCount = 9;
-+struct MenuChannel {
-+    LONG sequence, command, row, argument, done, count, state, selection;
-+    char16_t labels[RowCount][96];
++enum Command { Select = 1, Back, BindKey, BindMouse, Tab, Open };
++constexpr int TabCount = 5;
++constexpr int RowCount = 32;
++constexpr int TitleUnits = 48;
++constexpr int TabUnits = 32;
++constexpr int LabelUnits = 64;
++constexpr int ValueUnits = 64;
++constexpr int DescUnits = 256;
++constexpr int KindEnum = 0;
++constexpr int KindAction = 1;
++constexpr int FlagModified = 1;
++
++struct MenuRowData {
++    std::int32_t kind;
++    std::int32_t flags;
++    char16_t label[LabelUnits];
++    char16_t value[ValueUnits];
++    char16_t description[DescUnits];
 +};
-+static_assert(sizeof(MenuChannel) == 32 + RowCount * 192);
++
++struct MenuChannel {
++    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab;
++    char16_t headerTitle[TitleUnits];
++    char16_t tabNames[TabCount][TabUnits];
++    MenuRowData rows[RowCount];
++};
++static_assert(sizeof(MenuChannel) == 25288);
 +
 +MenuChannel* channel() {
 +    static MenuChannel* const memory = []() -> MenuChannel* {
@@ -403,18 +458,62 @@ index 0000000..a561e77
 +    return memory;
 +}
 +
++Object *setVisibility = nullptr, *getVisibility = nullptr, *clearChildren = nullptr;
++Object *addChildOverlay = nullptr, *overlayHAlign = nullptr, *overlayVAlign = nullptr;
++Object *addChildHBox = nullptr, *hboxSetSize = nullptr, *hboxSetHAlign = nullptr, *hboxSetVAlign = nullptr;
++Object *scrollIntoView = nullptr, *getScrollOffset = nullptr, *setScrollOffset = nullptr, *setRenderOpacity = nullptr;
++Object *userWidgetClass = nullptr, *panelClass = nullptr, *buttonClass = nullptr, *scrollBoxClass = nullptr;
++Object *textBlockClass = nullptr, *richTextClass = nullptr, *enumClass = nullptr, *sliderClass = nullptr, *settingsPageClass = nullptr;
++Object *enumNavigate = nullptr, *sliderNavigate = nullptr;
++
++Object* pcMenu = nullptr;
++Object* pcPage = nullptr;
++Object* pcScrollBox = nullptr;
++Object* pcHeaderRichText = nullptr;
++Object* pcSettingTitle = nullptr;
++Object* pcInfoContainer = nullptr;
++Object* pcDescText = nullptr;
++Object* pcBackGuide = nullptr;
++std::array<Object*, TabCount> pcTabs{};
++std::array<Object*, TabCount> tabInactiveOverlays{};
++std::array<Object*, TabCount> tabActiveOverlays{};
++std::array<Object*, TabCount> tabInactiveTexts{};
++std::array<Object*, TabCount> tabActiveTexts{};
++std::array<std::u16string, TabCount> lastTabLabels{};
 +std::array<Object*, RowCount> pcRows{};
++std::array<Object*, RowCount> rowPips{};
 +std::array<std::u16string, RowCount> lastLabels{};
-+std::array<std::uint8_t, RowCount> originalVisibility{};
-+Object *setVisibility = nullptr, *getVisibility = nullptr;
-+Object *userWidgetClass = nullptr, *panelClass = nullptr, *buttonClass = nullptr;
-+Object *enumClass = nullptr, *sliderClass = nullptr, *enumNavigate = nullptr, *sliderNavigate = nullptr;
++std::array<std::u16string, RowCount> lastValues{};
++std::array<std::u16string, RowCount> rowTitles{};
++std::array<std::u16string, RowCount> rowDescs{};
++std::array<int, RowCount> rowKinds{};
++std::array<Text, RowCount> rowValueSlots{};
++std::array<Text, TabCount> tabInactiveSlots{};
++std::array<Text, TabCount> tabActiveSlots{};
++Text headerTextSlot{};
++Text settingTitleSlot{};
++Text descTextSlot{};
++std::u16string lastHeaderTitle{};
++std::u16string lastDescText{};
++std::uint8_t arrowMask = 0; // bit0=LeftText, bit1=LeftImg, bit2=RightText, bit3=RightImg
++bool pcMenuFailed = false;
++int activeTabIndex = 0;
++int displayedTabs = TabCount;
++
 +std::atomic<unsigned> pulseButton{0};
 +std::atomic<ULONGLONG> pulseUntil{0};
 +int wantedTab = -1, lastTab = -1;
 +ULONGLONG tabDeadline = 0, nextTabPress = 0;
 +Point lastPointer{};
 +bool bindingPress = false;
++std::atomic<int> pcState{0}, queuedInput{0}, queuedWheel{0};
++std::atomic<ULONGLONG> openUntil{0}, pauseUntil{0};
++std::atomic<bool> hasPause{false};
++LONG waiting = 0;
++bool retryOpen = false;
++int selection = 0, displayed = 0;
++bool showing = false;
++
 +bool isA(Object* object, Object* type) {
 +    if (!object || !type) return false;
 +    for (auto* cls = object->type; cls; cls = field(cls, 0x40)) if (cls == type) return true;
@@ -424,12 +523,10 @@ index 0000000..a561e77
 +    pulseButton.store(button);
 +    pulseUntil.store(GetTickCount64() + 90);
 +}
-+std::atomic<int> pcState{0}, queuedInput{0};
-+std::atomic<ULONGLONG> openUntil{0}, pauseUntil{0};
-+std::atomic<bool> hasPause{false};
-+LONG waiting = 0;
-+int selection = 1, displayed = 0;
-+bool showing = false;
++struct Objects { Object** data; int count, capacity; };
++Objects arrayAt(Object* object, int offset) {
++    return *reinterpret_cast<Objects*>(reinterpret_cast<std::uint8_t*>(object) + offset);
++}
 +
 +void command(Command kind, int row = 0, int argument = 0) {
 +    auto* m = channel();
@@ -440,9 +537,27 @@ index 0000000..a561e77
 +    waiting = InterlockedIncrement(&m->sequence);
 +}
 +void visibility(Object* row, std::uint8_t value) {
-+    if (row) Call(row, setVisibility, &value);
++    if (row && setVisibility) Call(row, setVisibility, &value);
++}
++std::uint8_t getVis(Object* w) {
++    std::uint8_t v = 1;
++    if (w && getVisibility) Call(w, getVisibility, &v);
++    return v;
++}
++void setOpacity(Object* w, float op) {
++    if (w && setRenderOpacity) Call(w, setRenderOpacity, &op);
++}
++void setTextBlock(Object* block, Text& slot, const char16_t* value, Object* setFn = nullptr) {
++    Object* fn = setFn ? setFn : functionSetText;
++    if (!block || !fn || !functionToText || !textLibrary) return;
++    int length = static_cast<int>(std::char_traits<char16_t>::length(value)) + 1;
++    struct { String in; Text out; } args{{value, length, length}, slot};
++    Call(textLibrary, functionToText, &args);
++    slot = args.out;
++    Call(block, fn, &slot);
 +}
 +void label(Object* row, const char16_t* name) {
++    if (!row) return;
 +    // Transfer the initialized FText return slot to ProcessEvent. Its assignment releases the
 +    // previous value; the button owns the resulting reference after the transfer back.
 +    auto* text = reinterpret_cast<Text*>(reinterpret_cast<std::uint8_t*>(row) + ButtonText);
@@ -452,27 +567,366 @@ index 0000000..a561e77
 +    *text = args.out;
 +    if (auto* title = field(row, ButtonTitle)) Call(title, functionSetText, text);
 +}
-+void selectRow(int i) {
-+    if (i < 1 || i >= displayed) return;
++
++template <typename Fn>
++void walkWidgets(Object* widget, int depth, Fn&& visitor) {
++    if (!widget || depth > 32) return;
++    if (!visitor(widget, depth)) return;
++    if (isA(widget, userWidgetClass)) {
++        if (auto* tree = field(widget, 0x268)) {
++            walkWidgets(field(tree, 0x30), depth + 1, visitor);
++        }
++        return;
++    }
++    if (isA(widget, panelClass)) {
++        auto slots = arrayAt(widget, 0x168);
++        if (slots.data && slots.count > 0 && slots.count <= 1024) {
++            for (int i = 0; i < slots.count; ++i) {
++                if (slots.data[i]) walkWidgets(field(slots.data[i], 0x30), depth + 1, visitor);
++            }
++        }
++    }
++}
++
++Object* findFirstChild(Object* root, Object* wantedClass, std::initializer_list<Object*> skip = {}) {
++    Object* found = nullptr;
++    walkWidgets(root, 0, [&](Object* w, int) {
++        if (found) return false;
++        for (Object* s : skip) if (w == s) return false;
++        if (w != root && isA(w, wantedClass)) {
++            found = w;
++            return false;
++        }
++        return true;
++    });
++    return found;
++}
++
++Object* findScrollParent(Object* root, Object* targetChild) {
++    Object* best = nullptr;
++    walkWidgets(root, 0, [&](Object* w, int) {
++        if (w != targetChild && isA(w, scrollBoxClass)) {
++            if (findFirstChild(w, targetChild->type) != nullptr || [&]() {
++                bool has = false;
++                walkWidgets(w, 0, [&](Object* c, int) { if (c == targetChild) { has = true; return false; } return !has; });
++                return has;
++            }()) {
++                best = w;
++            }
++        }
++        return true;
++    });
++    return best;
++}
++
++void setTabVisual(int t, bool active) {
++    if (t < 0 || t >= TabCount || !pcTabs[t]) return;
++    if (tabInactiveOverlays[t] && tabActiveOverlays[t]) {
++        visibility(tabInactiveOverlays[t], active ? 1 : 4);
++        visibility(tabActiveOverlays[t], active ? 4 : 1);
++    }
++    if (!tabInactiveTexts[t] && tabActiveTexts[t]) {
++        setOpacity(tabActiveTexts[t], active ? 1.0f : 0.65f);
++    }
++}
++
++void setActiveTabVisual(int idx) {
++    activeTabIndex = idx;
++    for (int t = 0; t < displayedTabs; ++t) {
++        setTabVisual(t, t == idx);
++    }
++}
++
++bool ensurePcMenu() {
++    if (pcMenu) return true;
++    if (pcMenuFailed || !pauseScreen || !Resolve()) return false;
++    Object* stockSettings = field(pauseScreen, ScreenPageSettings);
++    if (!stockSettings || !stockSettings->type) {
++        return false; // Page_Settings may still be initializing; caller can retry on next tick.
++    }
++    Object* overlayPage = field(pauseScreen, ScreenPageOverlay);
++    if (!overlayPage) {
++        pcMenuFailed = true;
++        return false;
++    }
++
++    struct { Object* context; Object* type; Object* player; Object* result; } createMenu{pauseScreen, stockSettings->type, nullptr, nullptr};
++    Call(widgetLibrary, functionCreate, &createMenu);
++    Object* menu = createMenu.result;
++    if (!menu) {
++        std::fprintf(stderr, "[pc-menu] failed to create WBP_SettingsMenu_C clone\n");
++        pcMenuFailed = true;
++        return false;
++    }
++
++    Object* menuSlot = nullptr;
++    if (addChildOverlay) {
++        struct { Object* content; Object* slot; } add{menu, nullptr};
++        Call(overlayPage, addChildOverlay, &add);
++        menuSlot = add.slot;
++    } else {
++        struct { Object* content; Object* slot; } add{menu, nullptr};
++        Call(overlayPage, functionAddChild, &add);
++        menuSlot = add.slot;
++    }
++    if (!menuSlot) {
++        std::fprintf(stderr, "[pc-menu] failed to add pcMenu to Overlay_Page\n");
++        pcMenuFailed = true;
++        return false;
++    }
++    if (overlayHAlign && overlayVAlign) {
++        std::uint8_t fill = 0;
++        Call(menuSlot, overlayHAlign, &fill);
++        Call(menuSlot, overlayVAlign, &fill);
++    }
++    visibility(menu, 1); // Start collapsed until opened.
++
++    pcMenu = menu;
++    pcBackGuide = field(pcMenu, MenuBackGuide);
++    visibility(field(pcMenu, SettingsResetGuide), 1);
++
++    Object* tabGroup = field(pcMenu, SettingsTabGroup);
++    Object* overlayContent = field(pcMenu, SettingsOverlayContent);
++    Object* btnGuides = field(pcMenu, SettingsButtonGuides);
++
++    pcHeaderRichText = richTextClass ? findFirstChild(pcMenu, richTextClass, {tabGroup, overlayContent, btnGuides}) : nullptr;
++    if (pcHeaderRichText && functionRichSetText) {
++        setTextBlock(pcHeaderRichText, headerTextSlot, u"PC SETTINGS", functionRichSetText);
++        lastHeaderTitle = u"PC SETTINGS";
++    }
++
++    // Extract stock tabs from HorizontalBox_Tabs and append 5th tab.
++    Object* tabBox = tabGroup ? field(tabGroup, TabGroupTabsBox) : nullptr;
++    if (!tabBox) {
++        std::fprintf(stderr, "[pc-menu] missing HorizontalBox_Tabs\n");
++        pcMenuFailed = true;
++        return false;
++    }
++    auto tabSlots = arrayAt(tabBox, 0x168);
++    int origTabs = (tabSlots.data && tabSlots.count > 0) ? std::min<int>(tabSlots.count, TabCount) : 0;
++    for (int t = 0; t < origTabs; ++t) {
++        pcTabs[t] = tabSlots.data[t] ? field(tabSlots.data[t], 0x30) : nullptr;
++    }
++    while (origTabs > 0 && origTabs < TabCount) {
++        struct { Object* context; Object* type; Object* player; Object* result; } ct{pcMenu, pcTabs[0]->type, nullptr, nullptr};
++        Call(widgetLibrary, functionCreate, &ct);
++        if (!ct.result) break;
++        Object* hslot = nullptr;
++        if (addChildHBox) {
++            struct { Object* content; Object* slot; } add{ct.result, nullptr};
++            Call(tabBox, addChildHBox, &add);
++            hslot = add.slot;
++        } else {
++            struct { Object* content; Object* slot; } add{ct.result, nullptr};
++            Call(tabBox, functionAddChild, &add);
++            hslot = add.slot;
++        }
++        if (hslot && hboxSetHAlign && hboxSetVAlign) {
++            std::uint8_t fill = 0;
++            Call(hslot, hboxSetHAlign, &fill);
++            Call(hslot, hboxSetVAlign, &fill);
++        }
++        pcTabs[origTabs++] = ct.result;
++    }
++    // Ensure all tab slots share equal Fill width and capture Overlay_Active/Inactive + text widgets.
++    tabSlots = arrayAt(tabBox, 0x168);
++    if (tabSlots.data && hboxSetSize) {
++        for (int t = 0; t < std::min<int>(tabSlots.count, TabCount); ++t) {
++            if (tabSlots.data[t]) {
++                struct { float value; std::uint8_t rule; std::uint8_t pad[3]; } sz{1.0f, 1, {}};
++                Call(tabSlots.data[t], hboxSetSize, &sz);
++            }
++        }
++    }
++    for (int t = 0; t < TabCount; ++t) {
++        if (!pcTabs[t]) continue;
++        walkWidgets(pcTabs[t], 0, [&](Object* w, int) {
++            if (NameIs(w, "Overlay_Inactive")) tabInactiveOverlays[t] = w;
++            else if (NameIs(w, "Overlay_Active")) tabActiveOverlays[t] = w;
++            else if (NameIs(w, "TextBlock_NameInactive")) tabInactiveTexts[t] = w;
++            else if (NameIs(w, "TextBlock_NameActive")) tabActiveTexts[t] = w;
++            return true;
++        });
++        if (!tabActiveTexts[t]) tabActiveTexts[t] = findFirstChild(pcTabs[t], textBlockClass);
++    }
++
++    // Find the best SettingsMenuPageWidget child inside Overlay_Content (one containing an EnumSettingWidget).
++    Object* enumTemplate = nullptr;
++    if (overlayContent) {
++        auto pageSlots = arrayAt(overlayContent, 0x168);
++        if (pageSlots.data && pageSlots.count > 0 && pageSlots.count <= 64) {
++            for (int i = 0; i < pageSlots.count; ++i) {
++                Object* candidate = pageSlots.data[i] ? field(pageSlots.data[i], 0x30) : nullptr;
++                if (!candidate) continue;
++                if (!pcPage && isA(candidate, settingsPageClass)) {
++                    Object* box = field(candidate, PageSettingsBox);
++                    Object* et = box ? findFirstChild(box, enumClass) : nullptr;
++                    if (et) {
++                        pcPage = candidate;
++                        enumTemplate = et;
++                    }
++                }
++                visibility(candidate, candidate == pcPage ? 0 : 1);
++            }
++        }
++    }
++    if (!pcPage || !enumTemplate) {
++        std::fprintf(stderr, "[pc-menu] missing SettingsMenuPageWidget (%p) or EnumSettingWidget template (%p)\n",
++                     static_cast<void*>(pcPage), static_cast<void*>(enumTemplate));
++        pcMenuFailed = true;
++        return false;
++    }
++
++    Object* settingsBox = field(pcPage, PageSettingsBox);
++    pcScrollBox = findScrollParent(pcPage, settingsBox);
++    pcSettingTitle = field(pcPage, PageSettingName);
++
++    // Record which left/right arrow sub-widgets are visible in the game's EnumSettingWidget blueprint.
++    const auto isVis = [](std::uint8_t v) { return v == 0 || v == 3 || v == 4; };
++    arrowMask = 0;
++    if (isVis(getVis(field(enumTemplate, EnumLeftText)))) arrowMask |= 1;
++    if (isVis(getVis(field(enumTemplate, EnumLeftImage)))) arrowMask |= 2;
++    if (isVis(getVis(field(enumTemplate, EnumRightText)))) arrowMask |= 4;
++    if (isVis(getVis(field(enumTemplate, EnumRightImage)))) arrowMask |= 8;
++    if ((arrowMask & 3) == 0) arrowMask |= 2;
++    if ((arrowMask & 12) == 0) arrowMask |= 8;
++
++    // Pick the single description block inside Overlay_Info and collapse any alternate info panels.
++    if (Object* infoOverlay = field(pcPage, PageOverlayInfo)) {
++        auto infoSlots = arrayAt(infoOverlay, 0x168);
++        Object* chosenInfoWidget = nullptr;
++        if (infoSlots.data && infoSlots.count > 0 && infoSlots.count <= 32) {
++            for (int i = 0; i < infoSlots.count; ++i) {
++                Object* w = infoSlots.data[i] ? field(infoSlots.data[i], 0x30) : nullptr;
++                if (!w) continue;
++                if (!chosenInfoWidget && isA(w, textBlockClass)) {
++                    chosenInfoWidget = w;
++                    pcInfoContainer = w;
++                    pcDescText = w;
++                } else if (!chosenInfoWidget) {
++                    Object* desc = findFirstChild(w, textBlockClass);
++                    if (desc) {
++                        chosenInfoWidget = w;
++                        pcInfoContainer = w;
++                        pcDescText = desc;
++                    }
++                }
++                visibility(w, w == chosenInfoWidget ? 0 : 1);
++            }
++        }
++    }
++
++    // Replace template rows inside VerticalBox_Settings with our 32-row pool.
++    if (clearChildren) Call(settingsBox, clearChildren, nullptr);
++    for (int i = 0; i < RowCount; ++i) {
++        struct { Object* context; Object* type; Object* player; Object* result; } cr{pcPage, enumTemplate->type, nullptr, nullptr};
++        Call(widgetLibrary, functionCreate, &cr);
++        Object* row = cr.result;
++        if (!row) break;
++        struct { Object* content; Object* slot; } add{row, nullptr};
++        Call(settingsBox, functionAddChild, &add);
++        if (!add.slot) break;
++        reinterpret_cast<std::uint8_t*>(row)[0x488] = 1; // bEditable
++        walkWidgets(row, 0, [&](Object* w, int) {
++            if (NameIs(w, "HorizontalBox_Values")) {
++                rowPips[i] = w;
++                visibility(w, 1); // Hide the 2-option toggle pip bar on cloned PC rows.
++                return false;
++            }
++            return true;
++        });
++        visibility(row, 1);
++        pcRows[i] = row;
++    }
++
++    std::fprintf(stderr, "[pc-menu] cloned SettingsMenu header=%p tabs=%d page=%p scroll=%p desc=%p arrowMask=0x%x rows=%zu\n",
++                 static_cast<void*>(pcHeaderRichText), origTabs, static_cast<void*>(pcPage),
++                 static_cast<void*>(pcScrollBox), static_cast<void*>(pcDescText),
++                 static_cast<unsigned>(arrowMask),
++                 static_cast<std::size_t>(std::count_if(pcRows.begin(), pcRows.end(), [](Object* r) { return r != nullptr; })));
++    return pcRows[0] != nullptr;
++}
++
++void updateInfoPanel(int i) {
++    if (i < 0 || i >= displayed) return;
++    if (pcSettingTitle) {
++        const std::u16string& title = (pcState.load() == 2) ? lastHeaderTitle : rowTitles[i];
++        setTextBlock(pcSettingTitle, settingTitleSlot, title.c_str());
++    }
++    if (pcInfoContainer) visibility(pcInfoContainer, 0);
++    if (pcDescText && lastDescText != rowDescs[i]) {
++        setTextBlock(pcDescText, descTextSlot, rowDescs[i].c_str());
++        lastDescText = rowDescs[i];
++    }
++}
++
++void selectRow(int i, bool ensureVisible) {
++    if (displayed <= 0 || i < 0 || i >= displayed) return;
 +    selection = i;
 +    if (focus && pcRows[i]) Call(pcRows[i], focus, nullptr);
++    if (rowPips[i]) visibility(rowPips[i], 1);
++    updateInfoPanel(i);
++    if (ensureVisible && pcScrollBox && scrollIntoView && pcRows[i]) {
++        struct { Object* widget; std::uint8_t animate; std::uint8_t dest; std::uint8_t pad[2]; float padding; } args{
++            pcRows[i], 0, 0, {}, 0.0f
++        };
++        Call(pcScrollBox, scrollIntoView, &args);
++    }
 +}
++
++void setRowArrowsVisible(Object* row, bool showArrows) {
++    if (!row) return;
++    const auto vis = [&](int bit, std::size_t off) {
++        visibility(field(row, off), (showArrows && (arrowMask & bit)) ? 0 : 1);
++    };
++    vis(1, EnumLeftText);
++    vis(2, EnumLeftImage);
++    vis(4, EnumRightText);
++    vis(8, EnumRightImage);
++}
++
 +void resetPage() {
 +    pcState.store(0);
 +    queuedInput.store(0);
++    queuedWheel.store(0);
 +    wantedTab = -1;
 +    bindingPress = false;
++    retryOpen = false;
++    pcMenuFailed = false;
++    pcMenu = pcPage = pcScrollBox = pcHeaderRichText = pcSettingTitle = pcInfoContainer = pcDescText = pcBackGuide = nullptr;
++    pcTabs.fill(nullptr);
++    tabInactiveOverlays.fill(nullptr);
++    tabActiveOverlays.fill(nullptr);
++    tabInactiveTexts.fill(nullptr);
++    tabActiveTexts.fill(nullptr);
 +    pcRows.fill(nullptr);
++    rowPips.fill(nullptr);
++    for (auto& entry : lastTabLabels) entry.clear();
 +    for (auto& entry : lastLabels) entry.clear();
++    for (auto& entry : lastValues) entry.clear();
++    for (auto& entry : rowTitles) entry.clear();
++    for (auto& entry : rowDescs) entry.clear();
++    rowKinds.fill(0);
++    rowValueSlots.fill({});
++    tabInactiveSlots.fill({});
++    tabActiveSlots.fill({});
++    headerTextSlot = {};
++    settingTitleSlot = {};
++    descTextSlot = {};
++    lastHeaderTitle.clear();
++    lastDescText.clear();
 +    showing = false;
 +    displayed = 0;
++    selection = 0;
++    activeTabIndex = 0;
 +}
++
 +void showResponse(MenuChannel& m) {
 +    if (!pauseScreen || !setVisibility || !getVisibility) return;
 +    if (m.state == 0) {
 +        if (showing) {
-+            for (auto* row : pcRows) visibility(row, 1);
-+            for (int i = 0; i < RowCount; ++i) visibility(pauseRows[i], originalVisibility[i]);
++            if (pcMenu) visibility(pcMenu, 1);
++            visibility(field(pauseScreen, ScreenMainOverlay), 0);
 +            if (focus && settingsButton) Call(settingsButton, focus, nullptr);
 +        }
 +        showing = false;
@@ -480,33 +934,73 @@ index 0000000..a561e77
 +        pressedRow = hoveredRow = nullptr;
 +        return;
 +    }
++    if (!pcMenu && !ensurePcMenu()) {
++        if (!pcMenuFailed) retryOpen = true;
++        return;
++    }
++    retryOpen = false;
 +    if (!showing) {
-+        for (auto*& row : pcRows) {
-+            if (!row) {
-+                row = AddButton(pauseScreen, u" ", 2);
-+                if (!row) return;
-+                visibility(row, 1);
-+            }
-+        }
-+        for (int i = 0; i < RowCount; ++i) {
-+            if (pauseRows[i]) Call(pauseRows[i], getVisibility, &originalVisibility[i]);
-+            visibility(pauseRows[i], 1); // ESlateVisibility::Collapsed
-+        }
++        visibility(field(pauseScreen, ScreenMainOverlay), 1);
++        if (Object* stockSettings = field(pauseScreen, ScreenPageSettings)) visibility(stockSettings, 1);
++        visibility(pcMenu, 0);
 +        showing = true;
 +    }
++
++    if (lastHeaderTitle != m.headerTitle) {
++        lastHeaderTitle = m.headerTitle;
++        if (pcHeaderRichText && functionRichSetText) {
++            setTextBlock(pcHeaderRichText, headerTextSlot, m.headerTitle, functionRichSetText);
++        }
++    }
++
++    displayedTabs = std::clamp<int>(m.tabCount, 0, TabCount);
++    for (int t = 0; t < TabCount; ++t) {
++        if (!pcTabs[t]) continue;
++        visibility(pcTabs[t], t < displayedTabs ? 0 : 1);
++        if (t < displayedTabs && lastTabLabels[t] != m.tabNames[t]) {
++            if (tabInactiveTexts[t]) setTextBlock(tabInactiveTexts[t], tabInactiveSlots[t], m.tabNames[t]);
++            if (tabActiveTexts[t]) setTextBlock(tabActiveTexts[t], tabActiveSlots[t], m.tabNames[t]);
++            lastTabLabels[t] = m.tabNames[t];
++        }
++    }
++    const int tabIdx = std::clamp<int>(m.activeTab, 0, std::max(0, displayedTabs - 1));
++    const bool tabChanged = tabIdx != activeTabIndex;
++    setActiveTabVisual(tabIdx);
++
 +    displayed = std::clamp<int>(m.count, 0, RowCount);
 +    for (int i = 0; i < RowCount; ++i) {
-+        if (i < displayed && lastLabels[i] != m.labels[i]) {
-+            label(pcRows[i], m.labels[i]);
-+            lastLabels[i] = m.labels[i];
++        Object* row = pcRows[i];
++        if (!row) continue;
++        if (i < displayed) {
++            const auto& r = m.rows[i];
++            rowKinds[i] = r.kind;
++            rowTitles[i] = r.label;
++            rowDescs[i] = r.description;
++            if (lastLabels[i] != r.label) {
++                label(row, r.label);
++                lastLabels[i] = r.label;
++            }
++            if (lastValues[i] != r.value) {
++                setTextBlock(field(row, EnumValueText), rowValueSlots[i], r.value);
++                lastValues[i] = r.value;
++            }
++            setRowArrowsVisible(row, r.kind == KindEnum);
++            visibility(field(row, SettingModified), (r.flags & FlagModified) ? 0 : 1);
++            visibility(row, 0);
++        } else {
++            visibility(row, 1);
 +        }
-+        visibility(pcRows[i], i >= displayed ? 1 : i == 0 ? 3 : 0);
++    }
++    if (tabChanged && pcScrollBox && setScrollOffset) {
++        float zero = 0.0f;
++        Call(pcScrollBox, setScrollOffset, &zero);
 +    }
 +    bindingPress = false;
 +    pcState.store(m.state);
-+    selectRow(m.selection);
++    selectRow(m.selection, true);
 +    pressedRow = hoveredRow = nullptr;
-+    std::fprintf(stderr, "[pc-settings] native page: %ls (%d rows)\n", reinterpret_cast<const wchar_t*>(m.labels[0]), displayed);
++    std::fprintf(stderr, "[pc-settings] native page: %ls tab=%d (%d rows)\n",
++                 reinterpret_cast<const wchar_t*>(m.headerTitle), tabIdx, displayed);
 +}
 +
 +void APS5_VABI HookConstruct(Object* screen) {
@@ -534,12 +1028,29 @@ index 0000000..a561e77
 +        userWidgetClass = Find("UserWidget", "", "Class");
 +        panelClass = Find("PanelWidget", "", "Class");
 +        buttonClass = Find("HmqButtonWidget", "", "Class");
++        scrollBoxClass = Find("ScrollBox", "", "Class");
++        textBlockClass = Find("HmqTextBlock", "", "Class");
++        richTextClass = Find("HmqRichTextBlock", "", "Class");
++        if (!richTextClass) richTextClass = Find("RichTextBlock", "", "Class");
++        settingsPageClass = Find("SettingsMenuPageWidget", "", "Class");
 +        enumClass = Find("EnumSettingWidget", "", "Class");
 +        sliderClass = Find("SliderSettingWidget", "", "Class");
 +        enumNavigate = Find("HandleNavigation", "EnumSettingWidget", "Function");
 +        sliderNavigate = Find("HandleNavigation", "SliderSettingWidget", "Function");
 +        setVisibility = Find("SetVisibility", "Widget", "Function");
 +        getVisibility = Find("GetVisibility", "Widget", "Function");
++        clearChildren = Find("ClearChildren", "PanelWidget", "Function");
++        addChildOverlay = Find("AddChildToOverlay", "Overlay", "Function");
++        overlayHAlign = Find("SetHorizontalAlignment", "OverlaySlot", "Function");
++        overlayVAlign = Find("SetVerticalAlignment", "OverlaySlot", "Function");
++        addChildHBox = Find("AddChildToHorizontalBox", "HorizontalBox", "Function");
++        hboxSetSize = Find("SetSize", "HorizontalBoxSlot", "Function");
++        hboxSetHAlign = Find("SetHorizontalAlignment", "HorizontalBoxSlot", "Function");
++        hboxSetVAlign = Find("SetVerticalAlignment", "HorizontalBoxSlot", "Function");
++        scrollIntoView = Find("ScrollWidgetIntoView", "ScrollBox", "Function");
++        getScrollOffset = Find("GetScrollOffset", "ScrollBox", "Function");
++        setScrollOffset = Find("SetScrollOffset", "ScrollBox", "Function");
++        setRenderOpacity = Find("SetRenderOpacity", "Widget", "Function");
 +        geometry = Find("GetCachedGeometry", "Widget", "Function");
 +    }
 +    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
@@ -572,8 +1083,8 @@ index 0000000..a561e77
 +
 +void Install() {
 +    if (attempted.exchange(true) || !SarosNativeScale::executableSignatures().valid) return;
-+    const char* enabled = std::getenv("SAROS_NATIVE_UI");
-+    if (enabled == nullptr || std::string_view(enabled) != "1") return;
++    const char* enabledEnv = std::getenv("SAROS_NATIVE_UI");
++    if (enabledEnv == nullptr || std::string_view(enabledEnv) != "1") return;
 +    const std::uintptr_t construct = SystemMenuVtable + SlotConstruct * 8;
 +    const std::uintptr_t destruct = SystemMenuVtable + SlotDestruct * 8;
 +    const std::uintptr_t dispatch = SystemMenuVtable + SlotProcessEvent * 8;
@@ -737,11 +1248,6 @@ index 0000000..a561e77
 +           point.x < last.x && point.y < last.y;
 +}
 +
-+struct Objects { Object** data; int count, capacity; };
-+Objects arrayAt(Object* object, int offset) {
-+    return *reinterpret_cast<Objects*>(reinterpret_cast<std::uint8_t*>(object) + offset);
-+}
-+
 +// Walk only the visible branch under the pointer. Slots are visited front to back so
 +// a scrolled-out row or covered page cannot activate through its parent.
 +Object* hitChild(Object* widget, Point point, int depth) {
@@ -772,18 +1278,32 @@ index 0000000..a561e77
 +    Call(layoutLibrary, viewportSize, &view);
 +    const Point point{x * view.size.x, y * view.size.y};
 +    lastPointer = point;
-+    if (!showing && !widgetFlag(field(pauseScreen, ScreenMainOverlay), visible))
++    if (showing) {
++        if (pcBackGuide && widgetFlag(pcBackGuide, visible) && contains(pcBackGuide, point)) return pcBackGuide;
++        for (int t = 0; t < displayedTabs; ++t) {
++            if (pcTabs[t] && widgetFlag(pcTabs[t], visible) && contains(pcTabs[t], point)) return pcTabs[t];
++        }
++        Point sFirst{}, sLast{};
++        const bool clipped = pcScrollBox && boundsOf(pcScrollBox, sFirst, sLast);
++        if (!clipped || (point.x >= sFirst.x && point.x < sLast.x && point.y >= sFirst.y && point.y < sLast.y)) {
++            for (int i = 0; i < displayed; ++i) {
++                Object* row = pcRows[i];
++                if (row && widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
++            }
++        }
++        return nullptr;
++    }
++    if (!widgetFlag(field(pauseScreen, ScreenMainOverlay), visible))
 +        return hitChild(pauseScreen, point, 0);
-+    for (auto* row : (showing ? pcRows : pauseRows)) {
-+        if (showing && row == pcRows[0]) continue;
++    for (auto* row : pauseRows) {
 +        if (widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
 +    }
 +    return nullptr;
 +}
 +
 +Object* tabGroup() {
-+    auto* settings = pauseScreen ? field(pauseScreen, 0x590) : nullptr;
-+    return widgetFlag(settings, visible) ? field(settings, 0x3b8) : nullptr;
++    auto* settings = pauseScreen ? field(pauseScreen, ScreenPageSettings) : nullptr;
++    return widgetFlag(settings, visible) ? field(settings, SettingsTabGroup) : nullptr;
 +}
 +void advanceTab() {
 +    if (wantedTab < 0) return;
@@ -823,7 +1343,7 @@ index 0000000..a561e77
 +        };
 +        if (nav == enumNavigate) {
 +            // EnumSettingWidget supplies separate text/image variants of its left arrow.
-+            navigate(contains(field(row, 0x4b8), lastPointer) || contains(field(row, 0x4c0), lastPointer));
++            navigate(contains(field(row, EnumLeftText), lastPointer) || contains(field(row, EnumLeftImage), lastPointer));
 +            return;
 +        }
 +        // Use the slider track geometry (Overlay_Slider, falling back to Image_Progress).
@@ -891,8 +1411,16 @@ index 0000000..a561e77
 +    Object* row = rowAt(x, y);
 +    if (row != hoveredRow) {
 +        hoveredRow = row;
-+        if (row && showing) selectRow(static_cast<int>(std::find(pcRows.begin(), pcRows.end(), row) - pcRows.begin()));
-+        else if (row && focus) Call(row, focus, nullptr);
++        if (row && showing) {
++            auto it = std::find(pcRows.begin(), pcRows.begin() + displayed, row);
++            if (it != pcRows.begin() + displayed) {
++                selectRow(static_cast<int>(it - pcRows.begin()), false);
++            } else if (focus) {
++                Call(row, focus, nullptr);
++            }
++        } else if (row && focus) {
++            Call(row, focus, nullptr);
++        }
 +    }
 +    if (action == PointerAction::Down) {
 +        pressedRow = row;
@@ -905,9 +1433,31 @@ index 0000000..a561e77
 +            return true;
 +        }
 +        if (down && down == row) {
-+            if (showing) command(Select, selection, 1);
-+            else if (row == settingsButton || row == quitButton) choose(row);
-+            else nativeClick(row);
++            if (showing) {
++                if (row == pcBackGuide) {
++                    command(Back);
++                    return true;
++                }
++                auto tit = std::find(pcTabs.begin(), pcTabs.begin() + displayedTabs, row);
++                if (tit != pcTabs.begin() + displayedTabs) {
++                    command(Tab, static_cast<int>(tit - pcTabs.begin()), 0);
++                    return true;
++                }
++                auto rit = std::find(pcRows.begin(), pcRows.begin() + displayed, row);
++                if (rit != pcRows.begin() + displayed) {
++                    const int idx = static_cast<int>(rit - pcRows.begin());
++                    int arg = 1;
++                    if (rowKinds[idx] == KindEnum &&
++                        (contains(field(row, EnumLeftText), lastPointer) || contains(field(row, EnumLeftImage), lastPointer))) {
++                        arg = -1;
++                    }
++                    command(Select, idx, arg);
++                }
++            } else if (row == settingsButton || row == quitButton) {
++                choose(row);
++            } else {
++                nativeClick(row);
++            }
 +        }
 +        return showing || row || down;
 +    }
@@ -925,24 +1475,48 @@ index 0000000..a561e77
 +        }
 +    }
 +    if (!pauseScreen || waiting) return;
++    if (retryOpen) {
++        auto* m = channel();
++        if (m && m->state != 0) {
++            showResponse(*m);
++            if (retryOpen) return;
++        } else {
++            retryOpen = false;
++        }
++    }
 +    if (openUntil.exchange(0) >= GetTickCount64() && !showing) {
 +        command(Open);
 +        return;
++    }
++    if (showing) {
++        if (const int wheel = queuedWheel.exchange(0); wheel != 0 && pcScrollBox && getScrollOffset && setScrollOffset) {
++            float offset = 0.0f;
++            Call(pcScrollBox, getScrollOffset, &offset);
++            offset = std::max(0.0f, offset - (static_cast<float>(wheel) / 120.0f) * 64.0f);
++            Call(pcScrollBox, setScrollOffset, &offset);
++        }
 +    }
 +    int key = queuedInput.exchange(0);
 +    if (!showing || !key) return;
 +    if (key >= 0x2000) command(BindMouse, selection, key - 0x2000);
 +    else if (key >= 0x1000) command(BindKey, selection, key - 0x1000);
 +    else if (key == VK_ESCAPE || key == VK_F2) command(Back);
-+    else if (key == VK_UP || key == VK_DOWN) {
-+        if (displayed > 1) selectRow(1 + (selection - 1 + (key == VK_DOWN ? 1 : displayed - 2)) % (displayed - 1));
-+    } else command(Select, selection, key == VK_LEFT ? -1 : 1);
++    else if (key == 'Q' || key == 'E') {
++        if (displayedTabs > 0) {
++            const int next = (activeTabIndex + (key == 'E' ? 1 : displayedTabs - 1)) % displayedTabs;
++            command(Tab, next, 0);
++        }
++    } else if (key == VK_UP || key == VK_DOWN) {
++        if (displayed > 0) selectRow((selection + (key == VK_DOWN ? 1 : displayed - 1)) % displayed, true);
++    } else {
++        command(Select, selection, key == VK_LEFT ? -1 : 1);
++    }
 +}
 +
 +bool InSettings() { return pcState.load() != 0; }
 +unsigned MenuButtons() {
 +    const auto now = GetTickCount64();
-+    if (now < pauseUntil.load()) return 8;
++    if (now < pauseUntil.load() && !hasPause.load()) return 8;
 +    return now < pulseUntil.load() ? pulseButton.load() : 0;
 +}
 +
@@ -954,13 +1528,17 @@ index 0000000..a561e77
 +            if (InSettings()) queuedInput.store(VK_ESCAPE);
 +            else {
 +                openUntil.store(GetTickCount64() + 2500);
-+                if (!hasPause.load()) pauseUntil.store(GetTickCount64() + 150);
++                if (!hasPause.load()) pauseUntil.store(GetTickCount64() + 400);
 +            }
 +        }
 +        return true;
 +    }
 +    const int state = pcState.load();
 +    if (!state) return false;
++    if (state == 1 && msg == WM_MOUSEWHEEL) {
++        queuedWheel.fetch_add(static_cast<short>(HIWORD(wp)));
++        return true;
++    }
 +    if (state == 2 && (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN)) {
 +        queuedInput.store(0x2000 + (msg == WM_RBUTTONDOWN ? 2 :
 +                           msg == WM_MBUTTONDOWN ? 3 : HIWORD(wp) == XBUTTON1 ? 4 : 5));
@@ -971,10 +1549,11 @@ index 0000000..a561e77
 +        if (wp == VK_F4 || wp == VK_TAB) return false;
 +    }
 +    if (state != 2 && wp != VK_ESCAPE && wp != VK_UP && wp != VK_DOWN && wp != VK_LEFT &&
-+        wp != VK_RIGHT && wp != VK_RETURN && wp != VK_SPACE) return false;
++        wp != VK_RIGHT && wp != VK_RETURN && wp != VK_SPACE && wp != 'Q' && wp != 'E') return false;
 +    if (down && !(lp & (1LL << 30))) {
 +        if (state == 2 && wp != VK_ESCAPE) queuedInput.store(0x1000 + ((lp >> 16) & 511));
-+        else if (wp == VK_ESCAPE || wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_RETURN)
++        else if (wp == VK_ESCAPE || wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT ||
++                 wp == VK_RETURN || wp == 'Q' || wp == 'E')
 +            queuedInput.store(static_cast<int>(wp));
 +        else if (wp == VK_SPACE) queuedInput.store(VK_RETURN);
 +    }
@@ -993,6 +1572,8 @@ index 0000000..a561e77
 +        else if (pressed & 0x40) queuedInput.store(VK_DOWN);
 +        else if (pressed & 0x80) queuedInput.store(VK_LEFT);
 +        else if (pressed & 0x20) queuedInput.store(VK_RIGHT);
++        else if (pressed & 0x400) queuedInput.store('Q');
++        else if (pressed & 0x800) queuedInput.store('E');
 +        return;
 +    }
 +    if (!confirm || !installed.load()) return;

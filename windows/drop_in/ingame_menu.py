@@ -1,4 +1,4 @@
-"""Serve the game's native pause widgets. Only the launcher writes player configuration."""
+"""Serve the game's native Settings UI widgets. Only the launcher writes player configuration."""
 import configparser
 import ctypes
 from ctypes import wintypes
@@ -18,6 +18,7 @@ kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.OpenProcess.restype = ctypes.c_void_p
 kernel.CloseHandle.argtypes = [ctypes.c_void_p]
 kernel.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+
 
 def image_of(pid):
     handle = kernel.OpenProcess(0x1000, False, pid)
@@ -50,16 +51,55 @@ def game_window(exe):
     return found[0] if found else (None, None)
 
 
+TABS, ROWS = 5, 32
+TITLE_UNITS, TAB_UNITS = 48, 32
+LABEL_UNITS, VALUE_UNITS, DESC_UNITS = 64, 64, 256
+HEADER = struct.Struct("<10i")
+ROW_HEADER = struct.Struct("<2i")
+HEADER_TITLE_OFFSET = HEADER.size
+TAB_NAMES_OFFSET = HEADER_TITLE_OFFSET + TITLE_UNITS * 2
+ROWS_OFFSET = TAB_NAMES_OFFSET + TABS * TAB_UNITS * 2
+ROW_BYTES = ROW_HEADER.size + (LABEL_UNITS + VALUE_UNITS + DESC_UNITS) * 2
+BYTES = ROWS_OFFSET + ROWS * ROW_BYTES
 
-ROWS, UNITS = 9, 96
-HEADER = struct.Struct("<8i")
-BYTES = HEADER.size + ROWS * UNITS * 2
-GROUPS = {
-    "Display": ["mode", "preset", "refresh_rate", "vsync", "frame_limit"],
-    "Graphics": ["fov", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"],
-    "Effects": ["screen_shake", "motion_blur", "bloom", "depth_of_field", "film_grain", "chromatic_aberration", "vignette", "lens_flare"],
-    "Mouse and keyboard": ["mouse_look", "mouse_sensitivity", "prompts"],
+KIND_ENUM = 0
+KIND_ACTION = 1
+FLAG_MODIFIED = 1
+FLAG_RESTART = 2
+
+TAB_SPECS = [
+    ("DISPLAY", "Display", ["mode", "preset", "refresh_rate", "vsync", "frame_limit"]),
+    ("GRAPHICS", "Graphics", ["fov", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
+    ("EFFECTS", "Effects", ["screen_shake", "motion_blur", "bloom", "depth_of_field", "film_grain", "chromatic_aberration", "vignette", "lens_flare"]),
+    ("CONTROLS", "Controls", ["mouse_look", "mouse_sensitivity", "prompts"]),
+    ("KEY BINDINGS", "Key bindings", None),
+]
+
+DESCRIPTIONS = {
+    "mode": "Choose between Windowed, Borderless fullscreen, and Exclusive fullscreen display output.",
+    "preset": "Select the target window or display resolution.",
+    "refresh_rate": "Request a specific refresh rate when using Exclusive fullscreen mode.",
+    "vsync": "Synchronize presentation with monitor vertical blanking to prevent screen tearing.",
+    "frame_limit": "Cap the maximum rendered frame rate. Higher limits may also raise the guest flip clock after restart.",
+    "fov": "Adjust the horizontal gameplay camera field of view in degrees.",
+    "anti_aliasing": "Select edge smoothing and temporal upsampling method.",
+    "texture_filter": "Override texture magnification and mipmap filtering on world and character surfaces.",
+    "anisotropic": "Improve clarity of textures viewed at shallow angles.",
+    "shadows": "Set overall shadow map and Virtual Shadow Map detail quality.",
+    "ambient_occlusion": "Toggle screen-space and short-range Lumen ambient occlusion.",
+    "screen_shake": "Enable or disable gameplay camera shake effects.",
+    "motion_blur": "Toggle camera and object motion blur.",
+    "bloom": "Toggle post-process bloom glow around bright highlights.",
+    "depth_of_field": "Toggle cinematic depth-of-field blur.",
+    "film_grain": "Toggle film grain post-processing noise.",
+    "chromatic_aberration": "Toggle lens chromatic fringe distortion at screen edges.",
+    "vignette": "Toggle screen-corner vignette darkening.",
+    "lens_flare": "Toggle bright light source lens flare streaks.",
+    "mouse_look": "Choose direct mouse camera rotation or virtual right-stick emulation.",
+    "mouse_sensitivity": "Scale mouse camera look speed relative to your input configuration.",
+    "prompts": "Choose whether on-screen button prompts show keyboard and mouse icons or PlayStation controller icons.",
 }
+
 OPTIONS = {o.key: o for o in pc_settings.OPTIONS}
 DISPLAY = {"mode": ("Display mode", launcher_dialog.MODES), "preset": ("Resolution", launcher_dialog.PRESETS)}
 ACTIONS = dict(controls_dialog.ACTIONS)
@@ -71,9 +111,12 @@ class Menu:
         self.controls = self.play / "anyps5-input.ini"
         self.launch_values = pc_settings.load(kit)
         self.defaults = None
-        self.page, self.group, self.offset, self.action = "home", "", 0, ""
+        self.active_tab = 0
+        self.subpage = None
+        self.action = ""
         self.capture = None
-        self.choice_offset = 0
+        self.selection = 0
+        self._keybind_selection = 0
 
     def display(self):
         cfg = configparser.ConfigParser(interpolation=None)
@@ -84,13 +127,15 @@ class Menu:
         if key in DISPLAY:
             label, choices = DISPLAY[key]
             value = self.display().get("display", key, fallback="windowed" if key == "mode" else "desktop")
-            return label, choices, value, True
+            return label, choices, value, True, False
         option = OPTIONS[key]
         value = pc_settings.load(self.kit)[option.section, key]
-        return option.label, option.choices, value, not pc_settings.is_live(option) or key == "frame_limit"
+        restart = not pc_settings.is_live(option) or key == "frame_limit"
+        modified = value != option.default
+        return option.label, option.choices, value, restart, modified
 
     def change(self, key, new):
-        _, choices, value, _ = self.setting(key)
+        _, choices, value, _, _ = self.setting(key)
         if new not in choices or new == value:
             return
         if key in DISPLAY:
@@ -124,106 +169,138 @@ class Menu:
                 finally:
                     game.close()
 
+    def _description(self, key, restart):
+        base = DESCRIPTIONS.get(key, "")
+        note = "Takes effect after restarting the game." if restart else "Applies immediately."
+        return f"{base}\n\n{note}" if base else note
+
     def view(self):
-        """Pairs of visible labels and the action for that row. Row zero is the page heading."""
+        """Return (header_title, tab_names, active_tab, rows) where each row is (label, value, kind, flags, description, token)."""
+        tab_names = [spec[0] for spec in TAB_SPECS]
         if self.capture:
-            return [("Press a key or mouse button", None), ("Cancel", "back")]
-        if self.page == "home":
-            return [("PC SETTINGS", None), *((g, g) for g in GROUPS), ("Key bindings", "bindings"), ("Back to pause menu", "back")]
-        if self.page == "choices":
-            name, choices, value, restart = self.setting(self.action)
-            items = list(choices.items())
-            rows = [(name + ("  (* restart)" if restart else ""), None)]
-            for key, text in items[self.choice_offset:self.choice_offset + 5]:
-                rows.append((("[x] " if key == value else "") + text, key))
-            if self.choice_offset:
-                rows.append(("Previous page", "previous"))
-            if self.choice_offset + 5 < len(items):
-                rows.append(("Next page", "next"))
-            return rows + [("Back", "back")]
-        if self.page == "binding":
+            action_label = ACTIONS[self.action]
+            mode_text = "replace existing bindings" if self.capture == "replace" else "add an alternate binding"
+            desc = (f"Press any keyboard key or mouse button to {mode_text} for {action_label}.\n\n"
+                    "Press Escape or select Cancel to keep current bindings.")
+            return ("PRESS A KEY OR MOUSE BUTTON", tab_names, self.active_tab, [
+                ("Cancel", "", KIND_ACTION, 0, desc, "back"),
+            ])
+        if self.subpage == "binding":
+            action_label = ACTIONS[self.action]
             bound = controls_dialog.read(self.controls).get(self.action, [])
-            return [(ACTIONS[self.action], None), ("Change: " + controls_dialog.shown(bound), "replace"),
-                    ("Add another binding", "append"), ("Clear bindings", "clear"), ("Back", "back")]
-        keys = list(ACTIONS) if self.group == "bindings" else GROUPS[self.group]
-        header = "KEY BINDINGS" if self.group == "bindings" else self.group.upper()
-        rows = [(header + ("  (* restart)" if self.group != "bindings" else ""), None)]
-        if self.group == "bindings":
+            bound_text = controls_dialog.shown(bound)
+            return (f"PC SETTINGS - {action_label.upper()}", tab_names, self.active_tab, [
+                ("Change binding", bound_text, KIND_ACTION, 0,
+                 f"Replace all current bindings for {action_label}. Current: {bound_text}.\n\nApplies immediately.", "replace"),
+                ("Add alternate binding", "", KIND_ACTION, 0,
+                 f"Add a secondary keyboard key or mouse button without removing {bound_text}.\n\nApplies immediately.", "append"),
+                ("Clear bindings", "", KIND_ACTION, 0,
+                 f"Remove all keyboard and mouse bindings assigned to {action_label}.\n\nApplies immediately.", "clear"),
+                ("Back", "", KIND_ACTION, 0, "Return to the Key Bindings list.", "back"),
+            ])
+        _, _, keys = TAB_SPECS[self.active_tab]
+        if keys is None:
             bindings = controls_dialog.read(self.controls)
-        for key in keys[self.offset:self.offset + 5]:
-            if self.group == "bindings":
-                label = ACTIONS[key] + ": " + controls_dialog.shown(bindings.get(key, []))
-            else:
-                name, choices, value, restart = self.setting(key)
-                label = name + ("*" if restart else "") + ": " + choices.get(value, value)
-            rows.append((label, key))
-        if self.offset:
-            rows.append(("Previous page", "previous"))
-        if self.offset + 5 < len(keys):
-            rows.append(("Next page", "next"))
-        return rows + [("Back", "back")]
+            rows = []
+            for action_key, action_label in controls_dialog.ACTIONS:
+                bound_text = controls_dialog.shown(bindings.get(action_key, []))
+                rows.append((
+                    action_label,
+                    bound_text,
+                    KIND_ACTION,
+                    0,
+                    f"Select to change, add an alternate binding, or clear bindings for {action_label}.\n\nCurrent: {bound_text}. Applies immediately.",
+                    action_key,
+                ))
+            return ("PC SETTINGS", tab_names, self.active_tab, rows)
+        rows = []
+        for key in keys:
+            name, choices, value, restart, modified = self.setting(key)
+            flags = (FLAG_MODIFIED if modified else 0) | (FLAG_RESTART if restart else 0)
+            rows.append((
+                name,
+                choices.get(value, value),
+                KIND_ENUM,
+                flags,
+                self._description(key, restart),
+                key,
+            ))
+        return ("PC SETTINGS", tab_names, self.active_tab, rows)
 
     def back(self):
         if self.capture:
             self.capture = None
-        elif self.page in ("binding", "choices"):
-            self.page = "group"
-        elif self.page == "group":
-            self.page = "home"
-        else:
-            return 0
-        return 1
+            return 1
+        if self.subpage == "binding":
+            self.subpage = None
+            self.selection = self._keybind_selection
+            return 1
+        return 0
 
     def command(self, kind, row, arg):
-        if kind == 6:
-            self.page, self.capture = "home", None
+        if kind == 6:  # Open
+            self.active_tab = 0
+            self.subpage = None
+            self.capture = None
+            self.selection = 0
+            self._keybind_selection = 0
             return 1
-        if kind == 2:
+        if kind == 5:  # Tab
+            if 0 <= row < len(TAB_SPECS):
+                self.active_tab = row
+                self.subpage = None
+                self.capture = None
+                self.selection = 0
+            return 1
+        if kind == 2:  # Back
             return self.back()
         if self.capture and kind in (3, 4):
             source = (controls_dialog.EXTENDED if arg & 256 else controls_dialog.PLAIN).get(arg & 255) if kind == 3 else None
             if kind == 3 and source:
                 source = "KEY:" + source
             if kind == 4:
-                source = {1:"MOUSE:Left", 2:"MOUSE:Right", 3:"MOUSE:Middle", 4:"MOUSE:X1", 5:"MOUSE:X2"}.get(arg)
+                source = {1: "MOUSE:Left", 2: "MOUSE:Right", 3: "MOUSE:Middle", 4: "MOUSE:X1", 5: "MOUSE:X2"}.get(arg)
             if source:
                 sources = controls_dialog.read(self.controls).get(self.action, []) if self.capture == "append" else []
                 controls_dialog.write(self.controls, self.action, list(dict.fromkeys([*sources, source])))
                 self.capture = None
             return 2 if self.capture else 1
-        entries = self.view()
-        if kind != 1 or not 0 < row < len(entries):
+        _, _, _, entries = self.view()
+        if kind != 1 or not (0 <= row < len(entries)):
             return 2 if self.capture else 1
-        key = entries[row][1]
-        if key == "back":
+        self.selection = row
+        _, _, entry_kind, _, _, token = entries[row]
+        if token == "back":
             return self.back()
-        if self.page == "home":
-            self.group, self.offset, self.page = key, 0, "group"
-        elif self.page == "choices":
-            if key in ("previous", "next"):
-                self.choice_offset += 5 if key == "next" else -5
-            else:
-                self.change(self.action, key)
-                self.page = "group"
-        elif key in ("previous", "next"):
-            self.offset += 5 if key == "next" else -5
-        elif self.page == "binding":
-            if key == "clear":
+        if self.subpage == "binding":
+            if token == "clear":
                 controls_dialog.write(self.controls, self.action, [])
             else:
-                self.capture = key
-        elif self.group == "bindings":
-            self.page, self.action = "binding", key
+                self.capture = token
+                self.selection = 0
+        elif entry_kind == KIND_ACTION:
+            self._keybind_selection = row
+            self.action = token
+            self.subpage = "binding"
+            self.selection = 0
         else:
-            self.action, self.page = key, "choices"
-            _, choices, value, _ = self.setting(key)
-            self.choice_offset = (list(choices).index(value) // 5) * 5 if value in choices else 0
+            _, choices, value, _, _ = self.setting(token)
+            keys = list(choices)
+            if keys:
+                delta = -1 if arg < 0 else 1
+                idx = keys.index(value) if value in keys else 0
+                self.change(token, keys[(idx + delta) % len(keys)])
         return 2 if self.capture else 1
 
 
 def create_channel():
     name = "Local\\SarosPCMenu-" + uuid.uuid4().hex
     return name, mmap.mmap(-1, BYTES, tagname=name)
+
+
+def _encode_utf16(text, units):
+    data = text.encode("utf-16-le")[:2 * (units - 1)]
+    return data.ljust(units * 2, b"\0")
 
 
 def watch(kit, play, stop, size, channel):
@@ -233,20 +310,38 @@ def watch(kit, play, stop, size, channel):
         sequence, kind, row, arg = struct.unpack_from("<4i", channel)
         if sequence == handled:
             continue
-        previous = (menu.page, menu.group, menu.offset, menu.choice_offset, menu.capture)
+        error_title = None
         try:
             state = menu.command(kind, row, arg)
-            rows = menu.view() if state else []
+            header_title, tab_names, active_tab, rows = menu.view() if state else ("", [], 0, [])
         except (ValueError, OSError, configparser.Error) as error:
             print(f"PC settings: {error}", flush=True)
-            state, rows = 1, menu.view()
-            rows[0] = ("Could not apply setting", None)
-        selected = row if previous == (menu.page, menu.group, menu.offset, menu.choice_offset, menu.capture) else 1
-        for i, (label, _) in enumerate(rows):
-            data = label.encode("utf-16-le")[:2 * (UNITS - 1)]
-            offset = HEADER.size + i * UNITS * 2
-            channel[offset:offset + UNITS * 2] = data.ljust(UNITS * 2, b"\0")
-        struct.pack_into("<3i", channel, 20, len(rows), state, max(1, min(selected, len(rows) - 1)))
+            state = 1
+            header_title, tab_names, active_tab, rows = menu.view()
+            error_title = f"Could not apply setting: {error}"
+        if state:
+            if error_title:
+                header_title = "COULD NOT APPLY SETTING"
+            rows = rows[:ROWS]
+            channel[HEADER_TITLE_OFFSET:TAB_NAMES_OFFSET] = _encode_utf16(header_title, TITLE_UNITS)
+            for t in range(TABS):
+                t_off = TAB_NAMES_OFFSET + t * TAB_UNITS * 2
+                channel[t_off:t_off + TAB_UNITS * 2] = _encode_utf16(tab_names[t] if t < len(tab_names) else "", TAB_UNITS)
+            for i, (label, value, entry_kind, flags, desc, _) in enumerate(rows):
+                if error_title:
+                    desc = error_title
+                r_off = ROWS_OFFSET + i * ROW_BYTES
+                ROW_HEADER.pack_into(channel, r_off, entry_kind, flags)
+                l_off = r_off + ROW_HEADER.size
+                v_off = l_off + LABEL_UNITS * 2
+                d_off = v_off + VALUE_UNITS * 2
+                channel[l_off:v_off] = _encode_utf16(label, LABEL_UNITS)
+                channel[v_off:d_off] = _encode_utf16(value, VALUE_UNITS)
+                channel[d_off:d_off + DESC_UNITS * 2] = _encode_utf16(desc, DESC_UNITS)
+            sel = max(0, min(menu.selection, len(rows) - 1)) if rows else 0
+            struct.pack_into("<5i", channel, 20, len(rows), state, sel, len(tab_names), active_tab)
+        else:
+            struct.pack_into("<5i", channel, 20, 0, 0, 0, 0, 0)
         # Publish last. The game holds off sending another command until it consumes this response.
         struct.pack_into("<i", channel, 16, sequence)
         handled = sequence
