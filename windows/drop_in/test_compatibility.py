@@ -17,6 +17,29 @@ import recompile_guest as guest
 
 
 class LauncherCompatibility(unittest.TestCase):
+    def test_window_can_appear_after_shader_warmup(self):
+        from experiments.interpolation import windowed_client
+
+        elapsed = 0.0
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def windows(pid):
+            return [(42, "Saros", True)] if elapsed >= 100 else []
+
+        with (patch.object(windowed_client.subprocess, "Popen") as popen,
+              patch.object(windowed_client.time, "monotonic", lambda: elapsed),
+              patch.object(windowed_client.time, "sleep", advance),
+              patch.object(windowed_client, "_windows", windows),
+              patch.object(windowed_client.win32gui, "GetClientRect", return_value=(0, 0, 2560, 1440)),
+              patch.object(windowed_client, "resize") as resize):
+            game = popen.return_value.__enter__.return_value
+            game.pid = 123
+            game.poll.side_effect = lambda: None if elapsed < 120 else 0
+            windowed_client.run_windowed([], ".", {})
+            resize.assert_called_once_with(123, windows, client_size=(2560, 1440))
+
     def test_resized_title_checks_every_other_byte(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pc_display, "SIZE_WORDS", (7, 17)):
             title = Path(temp) / "Saros.exe"

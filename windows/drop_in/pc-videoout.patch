@@ -45,10 +45,10 @@ index 007c3d8..6b75b0c 100644
      "MouseInput.cpp.obj",
 diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
 new file mode 100644
-index 0000000..acb59c8
+index 0000000..9fd5f1f
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +
@@ -60,13 +60,14 @@ index 0000000..acb59c8
 +void UpdateCamera(void* world, bool gameplay);
 +bool MouseDelta(double dx, double dy);
 +void ClearMouseDelta();
-+void Activate(bool pointer);
++enum class PointerAction { Move, Down, Up, Cancel };
++bool PausePointer(double x, double y, PointerAction action);
 +
 +}
 +
 +#endif
 diff --git a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
-index ccfb26a..8690c9f 100644
+index ccfb26a..c33257c 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
 @@ -126,13 +126,18 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
@@ -90,12 +91,20 @@ index ccfb26a..8690c9f 100644
              SDL_SetWindowDisplayMode(window, nullptr);
              require(SDL_SetWindowFullscreen(window, fullscreenFlag) == 0, SDL_GetError());
          }
+@@ -284,6 +289,7 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
+ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::uintptr_t wParam, std::intptr_t lParam, std::uintptr_t subclassId, std::uintptr_t referenceData) {
+ #ifdef _WIN32
+     static_cast<void>(subclassId);
++    if (SarosMenuCursor::HandleWindowMessage(static_cast<HWND>(hwnd), message, wParam, lParam)) return message == WM_SETCURSOR ? TRUE : 0;
+     if (message == WM_SIZING) {
+         reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+         return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..af42178
+index 0000000..295ef94
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,480 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -128,6 +137,7 @@ index 0000000..af42178
 +constexpr std::size_t SlotProcessEvent = 80;
 +constexpr std::size_t SlotConstruct = 121;
 +constexpr std::size_t SlotDestruct = 122;
++constexpr std::size_t ScreenMainOverlay = 0x420;
 +constexpr std::size_t ScreenButtons = 0x438;
 +constexpr std::size_t ScreenResume = 0x440;
 +constexpr std::size_t ButtonText = 0x408;
@@ -187,7 +197,25 @@ index 0000000..af42178
 +std::mutex buttonsMutex;
 +Object* quitButton = nullptr;
 +Object* settingsButton = nullptr;
-+Object* isHovered = nullptr;
++std::array<Object*, 9> pauseRows{};
++Object* pauseScreen = nullptr;
++Object* pressedRow = nullptr;
++Object* hoveredRow = nullptr;
++Object *geometry = nullptr, *localSize = nullptr, *localToViewport = nullptr, *viewportSize = nullptr;
++Object *slateLibrary = nullptr, *layoutLibrary = nullptr, *visible = nullptr, *enabled = nullptr, *focus = nullptr;
++constexpr std::uintptr_t HmqAccept = 0x17ee690;
++using Accept = bool APS5_VABI (*)(Object*, int);
++struct Point { double x, y; };
++struct Geometry { alignas(8) std::uint8_t data[56]; };
++void Call(Object*, Object*, void*);
++Object* field(Object* o, std::size_t offset) {
++    return *reinterpret_cast<Object**>(reinterpret_cast<std::uint8_t*>(o) + offset);
++}
++bool widgetFlag(Object* widget, Object* fn) {
++    bool result = false;
++    if (widget && fn) Call(widget, fn, &result);
++    return result;
++}
 +std::atomic<bool> installed{false};
 +std::atomic<bool> attempted{false};
 +
@@ -292,12 +320,32 @@ index 0000000..af42178
 +    std::lock_guard lock(buttonsMutex);
 +    settingsButton = settings;
 +    quitButton = quit;
-+    isHovered = Find("IsHovered", "Widget", "Function");
++    pauseScreen = screen;
++    for (std::size_t i = 0; i < 7; ++i) pauseRows[i] = field(screen, ScreenResume + i * sizeof(Object*));
++    pauseRows[7] = settings;
++    pauseRows[8] = quit;
++    if (!geometry) {
++        localSize = Find("GetLocalSize", "SlateBlueprintLibrary", "Function");
++        localToViewport = Find("LocalToViewport", "SlateBlueprintLibrary", "Function");
++        viewportSize = Find("GetViewportSize", "WidgetLayoutLibrary", "Function");
++        slateLibrary = Find("Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary");
++        layoutLibrary = Find("Default__WidgetLayoutLibrary", "", "WidgetLayoutLibrary");
++        visible = Find("IsVisible", "Widget", "Function");
++        enabled = Find("GetIsEnabled", "Widget", "Function");
++        focus = Find("SetFocus", "Widget", "Function");
++        geometry = Find("GetCachedGeometry", "Widget", "Function");
++    }
 +    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
 +}
 +
 +void APS5_VABI HookDestruct(Object* screen) {
-+    { std::lock_guard lock(buttonsMutex); settingsButton = quitButton = nullptr; }
++    {
++        std::lock_guard lock(buttonsMutex);
++        if (pauseScreen == screen) {
++            pauseRows.fill(nullptr);
++            pauseScreen = settingsButton = quitButton = hoveredRow = pressedRow = nullptr;
++        }
++    }
 +    originalDestruct(screen);
 +}
 +
@@ -446,38 +494,95 @@ index 0000000..af42178
 +    }
 +}
 +
-+void Activate(bool pointer) {
-+    std::lock_guard lock(buttonsMutex);
-+    for (auto* button : {settingsButton, quitButton}) {
-+        if (!button) continue;
-+        bool selected = false;
-+        if (pointer) {
-+            if (isHovered) Call(button, isHovered, &selected);
-+        } else {
-+            std::uint32_t focused = 0;
-+            std::memcpy(&focused, reinterpret_cast<const std::uint8_t*>(button) + ButtonFocused, sizeof(focused));
-+            selected = focused != 0;
++namespace {
++void choose(Object* button) {
++    if (button == settingsButton) {
++        wchar_t name[96]{};
++        DWORD length = GetEnvironmentVariableW(L"SAROS_SETTINGS_EVENT", name, 96);
++        DWORD launcher = 0;
++        if (length > 0 && length < 96 && swscanf(name, L"SarosSettingsPanel-%lu", &launcher) == 1 && launcher) {
++            HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
++            if (event) {
++                AllowSetForegroundWindow(launcher);
++                const BOOL sent = SetEvent(event);
++                CloseHandle(event);
++                std::fprintf(stderr, sent ? "[pc-menu] settings requested from launcher %lu\n" :
++                                            "[pc-menu] could not signal launcher %lu\n", launcher);
++            } else {
++                std::fprintf(stderr, "[pc-menu] launcher event unavailable: %lu\n", GetLastError());
++            }
 +        }
-+        if (!selected) continue;
-+        if (button == settingsButton) {
-+            const auto* name = _wgetenv(L"SAROS_SETTINGS_EVENT");
-+            HANDLE event = name ? OpenEventW(EVENT_MODIFY_STATE, FALSE, name) : nullptr;
-+            if (event) { SetEvent(event); CloseHandle(event); }
-+        } else {
-+            SDL_Event quit{};
-+            quit.type = SDL_QUIT;
-+            SDL_PushEvent(&quit);
-+        }
-+        std::fprintf(stderr, "[pc-menu] %s chosen\n", button == settingsButton ? "settings" : "exit");
-+        break;
++    } else {
++        SDL_Event quit{};
++        quit.type = SDL_QUIT;
++        SDL_PushEvent(&quit);
 +    }
++}
++
++// Coordinates from the platform are fractions of the presented game image. Unreal's LocalToViewport
++// accounts for the active viewport, widget transforms and DPI, including the centered ultrawide HUD.
++Object* rowAt(double x, double y) {
++    if (!pauseScreen || !geometry || !localSize || !localToViewport || !viewportSize ||
++        !slateLibrary || !layoutLibrary || !widgetFlag(field(pauseScreen, ScreenMainOverlay), visible)) return nullptr;
++    struct { Object* world; Point size; } view{pauseScreen, {}};
++    Call(layoutLibrary, viewportSize, &view);
++    x *= view.size.x;
++    y *= view.size.y;
++    for (auto* row : pauseRows) {
++        if (!widgetFlag(row, visible) || !widgetFlag(row, enabled)) continue;
++        struct { Geometry geom; Point size; } size{};
++        Call(row, geometry, &size.geom);
++        Call(slateLibrary, localSize, &size);
++        struct { Object* world; Geometry geom; Point local, pixel, viewport; } bounds{pauseScreen, size.geom, {}, {}, {}};
++        Call(slateLibrary, localToViewport, &bounds);
++        const Point first = bounds.pixel;
++        bounds.local = size.size;
++        Call(slateLibrary, localToViewport, &bounds);
++        if (x >= first.x && y >= first.y && x < bounds.pixel.x && y < bounds.pixel.y) return row;
++    }
++    return nullptr;
++}
++}
++
++bool PausePointer(double x, double y, PointerAction action) {
++    // Construct, destruct and pointer dispatch run on the game thread. A native click can
++    // synchronously destroy the screen, so never hold buttonsMutex while invoking it.
++    if (!pauseScreen) return false;
++    if (action == PointerAction::Cancel) { pressedRow = nullptr; hoveredRow = nullptr; return false; }
++    Object* row = rowAt(x, y);
++    if (row != hoveredRow) {
++        hoveredRow = row;
++        if (row && focus) Call(row, focus, nullptr);
++    }
++    if (action == PointerAction::Down) pressedRow = row;
++    if (action == PointerAction::Up) {
++        auto* down = std::exchange(pressedRow, nullptr);
++        if (down && down == row) {
++            if (row == settingsButton || row == quitButton) choose(row);
++            else {
++                // HmqButtonWidget's own InputAction_Accept callback delivers click sound and delegate.
++                const auto accept = reinterpret_cast<Accept>(HmqAccept);
++                accept(row, 1);
++                accept(row, 0);
++            }
++        }
++        return row || down;
++    }
++    return row != nullptr;
 +}
 +
 +void Pad(std::uint32_t buttons) {
 +    Install();
 +    const bool confirm = (buttons & ~lastButtons & PadCross) != 0;
 +    lastButtons = buttons;
-+    if (confirm && installed.load()) Activate(false);
++    if (!confirm || !installed.load()) return;
++    std::lock_guard lock(buttonsMutex);
++    for (auto* row : {settingsButton, quitButton}) {
++        if (!row) continue;
++        std::uint32_t focused = 0;
++        std::memcpy(&focused, reinterpret_cast<const std::uint8_t*>(row) + ButtonFocused, sizeof(focused));
++        if (focused) { choose(row); break; }
++    }
 +}
 +}
 diff --git a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
@@ -534,7 +639,7 @@ index 63901ae..6810250 100644
          hostFocusSynced = true;
          HostVolume volume;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
-index bf9c8e5..1347555 100644
+index bf9c8e5..7bc2794 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 @@ -1,6 +1,7 @@
@@ -553,7 +658,15 @@ index bf9c8e5..1347555 100644
  };
  
  inline State& state() {
-@@ -114,9 +116,11 @@ inline bool viewportWantsPointer() {
+@@ -94,6 +96,7 @@ T guest(std::uintptr_t address) {
+ 
+ inline void release(void* slate) {
+     auto& s = state();
++    GameUi::PausePointer(0, 0, GameUi::PointerAction::Cancel);
+     for (int button = 0; button != 3; ++button) {
+         if ((s.held & (1u << button)) == 0) continue;
+         guest<UpFunction>(OnMouseUp)(slate, button, -1.0, -1.0);
+@@ -114,9 +117,11 @@ inline bool viewportWantsPointer() {
          if (viewport == nullptr || *reinterpret_cast<const void* const*>(viewport) != guest<const void*>(GameViewportTable)) continue;
          const auto capture = static_cast<CaptureMode>(viewport[MouseCaptureModeOffset]);
          const auto* world = *reinterpret_cast<const void* const*>(context + WorldOffset);
@@ -566,7 +679,7 @@ index bf9c8e5..1347555 100644
      }
      return true;
  }
-@@ -135,6 +139,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -135,6 +140,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
      guest<PollFunction>(PollInput)(platform, deltaSeconds);
      auto& s = state();
      if (!s.installed.load(std::memory_order_acquire)) return;
@@ -574,15 +687,21 @@ index bf9c8e5..1347555 100644
      updatePointerMode();
      std::array<MouseEvent, 64> events;
      std::size_t count = 0;
-@@ -180,6 +185,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
-             handled = guest<DownFunction>(OnMouseDown)(slate, noPlatformWindow.data(), event.button, event.x, event.y);
-         } else if (event.type == EventType::Up && (s.held & bit) != 0) {
-             s.held &= ~bit;
-+            if (event.button == 0) GameUi::Activate(true);
-             handled = guest<UpFunction>(OnMouseUp)(slate, event.button, event.x, event.y);
-         } else if (event.type == EventType::Wheel) {
-             handled = guest<WheelFunction>(OnMouseWheel)(slate, event.wheel, event.x, event.y);
-@@ -194,7 +200,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -167,6 +173,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+             release(slate);
+             continue;
+         }
++        const auto extent = s.extent.load(std::memory_order_relaxed);
++        const auto width = static_cast<unsigned>(extent >> 32), height = static_cast<unsigned>(extent);
++        if (width && height && event.button == 0 && event.type != EventType::Wheel) {
++            const auto action = event.type == EventType::Move ? GameUi::PointerAction::Move :
++                                event.type == EventType::Down ? GameUi::PointerAction::Down : GameUi::PointerAction::Up;
++            if (GameUi::PausePointer(static_cast<double>(event.x) / width, static_cast<double>(event.y) / height, action)) continue;
++        }
+         if (s.cursorX != event.x || s.cursorY != event.y || event.type == EventType::Move) {
+             s.cursorX = event.x;
+             s.cursorY = event.y;
+@@ -194,7 +207,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
  
  inline bool APS5_VABI attached(const void* platform) {
      auto& s = state();
@@ -591,7 +710,7 @@ index bf9c8e5..1347555 100644
             guest<AttachedFunction>(MouseAttached)(platform);
  }
  
-@@ -213,8 +219,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
+@@ -213,8 +226,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
  inline bool Initialize() {
      static const bool installed = [] {
          const char* option = std::getenv("SAROS_MENU_CURSOR");
@@ -603,7 +722,7 @@ index bf9c8e5..1347555 100644
          s.base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
          if (s.base == 0) return false;
          std::array hooks{
-@@ -255,7 +263,7 @@ inline bool Initialize() {
+@@ -255,7 +270,7 @@ inline bool Initialize() {
  }
  
  inline bool Active() {
@@ -612,6 +731,100 @@ index bf9c8e5..1347555 100644
  }
  
  inline bool PointerMode() {
+@@ -266,53 +281,43 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
+     if (Active()) state().extent.store((std::uint64_t{width} << 32) | height, std::memory_order_relaxed);
+ }
+ 
+-inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+-    if (!PointerMode() || window == nullptr) return false;
++// Windows delivers client coordinates on the window thread. Queue them for Slate's game-thread poll.
++inline bool HandleWindowMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
++    if (!PointerMode()) return false;
+     auto& s = state();
+     MouseEvent input{};
+-    int x = 0;
+-    int y = 0;
+-    const auto windowId = SDL_GetWindowID(window);
+-    switch (event.type) {
+-        case SDL_WINDOWEVENT:
+-            if (event.window.windowID != windowId || event.window.event != SDL_WINDOWEVENT_FOCUS_LOST) return false;
+-            input.type = EventType::Release;
+-            break;
+-        case SDL_MOUSEMOTION:
+-            if (event.motion.windowID != windowId) return false;
+-            input.type = EventType::Move;
+-            x = event.motion.x;
+-            y = event.motion.y;
+-            break;
+-        case SDL_MOUSEBUTTONDOWN:
+-        case SDL_MOUSEBUTTONUP:
+-            if (event.button.windowID != windowId) return false;
+-            input.type = event.type == SDL_MOUSEBUTTONDOWN ? EventType::Down : EventType::Up;
+-            switch (event.button.button) {
+-                case SDL_BUTTON_LEFT: input.button = 0; break;
+-                case SDL_BUTTON_MIDDLE: input.button = 1; break;
+-                case SDL_BUTTON_RIGHT: input.button = 2; break;
+-                default: return true;
+-            }
+-            x = event.button.x;
+-            y = event.button.y;
++    POINT point{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
++    switch (message) {
++        case WM_SETCURSOR:
++            if (LOWORD(lp) != HTCLIENT) return false;
++            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
++            return true;
++        case WM_MOUSEMOVE: input.type = EventType::Move; break;
++        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
++        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
++        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
++            input.type = message == WM_LBUTTONUP || message == WM_MBUTTONUP || message == WM_RBUTTONUP ?
++                         EventType::Up : EventType::Down;
++            input.button = message >= WM_MBUTTONDOWN ? 1 : message >= WM_RBUTTONDOWN ? 2 : 0;
+             break;
+-        case SDL_MOUSEWHEEL:
+-            if (event.wheel.windowID != windowId) return false;
++        case WM_MOUSEWHEEL:
++            if (!ScreenToClient(hwnd, &point)) return false;
+             input.type = EventType::Wheel;
+-            input.wheel = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.preciseY : event.wheel.preciseY;
+-            SDL_GetMouseState(&x, &y);
++            input.wheel = static_cast<short>(HIWORD(wp)) / float(WHEEL_DELTA);
++            break;
++        case WM_KILLFOCUS: case WM_CANCELMODE:
++            input.type = EventType::Release;
+             break;
+         default: return false;
+     }
++    int x = point.x, y = point.y;
+     if (input.type != EventType::Release) {
+-        if (SDL_GetRelativeMouseMode() || SDL_GetKeyboardFocus() != window) return true;
+         const auto extent = s.extent.load(std::memory_order_relaxed);
+         const auto width = static_cast<unsigned>(extent >> 32);
+         const auto height = static_cast<unsigned>(extent);
+-        int windowWidth = 0;
+-        int windowHeight = 0;
+-        SDL_GetWindowSize(window, &windowWidth, &windowHeight);
++        RECT client{};
++        if (!GetClientRect(hwnd, &client)) return false;
++        const int windowWidth = client.right - client.left, windowHeight = client.bottom - client.top;
+         if (width == 0 || height == 0 || windowWidth <= 0 || windowHeight <= 0) return true;
+         const auto scale = std::min(double(windowWidth) / width, double(windowHeight) / height);
+         const auto presentedWidth = static_cast<int>(width * scale);
+@@ -338,7 +343,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+         s.pending = 1;
+         s.events[0] = {EventType::Release, 0, 0};
+     }
+-    return event.type != SDL_WINDOWEVENT;
++    return message != WM_KILLFOCUS && message != WM_CANCELMODE;
++}
++
++inline bool HandleEvent(const SDL_Event& event, SDL_Window*) {
++    return PointerMode() && (event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN ||
++                             event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL);
+ }
+ 
+ } // namespace SarosMenuCursor
 diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
 index cdce8de..43747e3 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp

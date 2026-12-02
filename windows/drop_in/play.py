@@ -509,6 +509,9 @@ def run_game(args, source, game, workspace, in_place):
         install_host(play, host_files, optimized)
         write_json(stamp, {"runtime": build, "preset": preset, "size": size, "overlay": overlay,
                           "guest_framing": runtime.get("guest_framing"), "guest_manifest": digest(WINDOWS / "guest-files.json")})
+    if optimized:
+        pipeline_list = HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm")
+        write_changed(play / "assets" / "pipelines" / pipeline_list.name, pipeline_list.read_bytes())
     controls = play / "anyps5-input.ini"
     if not controls.exists():
         shutil.copyfile(HERE / "controls.ini", controls)
@@ -545,7 +548,7 @@ def run_game(args, source, game, workspace, in_place):
     if os.environ.get("SAROS_PC_TIMING_CHECK") == "1":
         environment["SAROS_PC_TIMING_CHECK"] = "1"
     mouse_enabled = "1" if aim == "mouse" else "0"
-    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR=mouse_enabled)
+    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR="1")
     for variable, relative in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming"),
                                ("USERPROFILE", "Profile"), ("TEMP", "Temp"), ("TMP", "Temp")):
         folder = workspace / "state" / relative

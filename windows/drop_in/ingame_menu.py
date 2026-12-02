@@ -62,7 +62,7 @@ def live_defaults(pid, launch_values):
 
 def open_panel(kit, hwnd, pid, defaults, controls):
     before = pc_settings.load(kit)
-    choice = launcher_dialog.edit_settings(None, kit, game=hwnd, controls=controls, live=defaults is not None)
+    choice = launcher_dialog.edit_settings(hwnd, kit, game=hwnd, controls=controls, live=defaults is not None)
     if choice == launcher_dialog.QUIT_GAME:
         gui.PostMessage(hwnd, c.WM_CLOSE, 0, 0)
         return

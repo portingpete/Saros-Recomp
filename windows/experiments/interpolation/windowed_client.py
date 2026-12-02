@@ -77,7 +77,9 @@ def run_windowed(command, installation, env, *, output=None, size=(WIDTH, HEIGHT
         deadline = time.monotonic() + 90
         configured = False
         next_check = time.monotonic()
-        while game.poll() is None and time.monotonic() < deadline:
+        # Shader warm-up can finish minutes after process creation. Start watching eagerly,
+        # but keep looking for the first real window for as long as the game is alive.
+        while game.poll() is None and (not configured or time.monotonic() < deadline):
             if time.monotonic() >= next_check:
                 matches = [h for h, title, visible in _windows(game.pid)
                            if visible and ("saros" in title.lower() or "ppsa07631" in title.lower())]
@@ -90,6 +92,8 @@ def run_windowed(command, installation, env, *, output=None, size=(WIDTH, HEIGHT
                             if game.poll() is None:
                                 print(f"Window resize unavailable: {error}")
                             break
+                        if not configured:
+                            deadline = max(deadline, time.monotonic() + 5.0)
                         configured = True
                 next_check = time.monotonic() + 2.0
             time.sleep(0.25)

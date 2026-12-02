@@ -109,6 +109,7 @@ def edit_settings(parent, kit, game=None, controls=None, live=True):
     controls: the installation's input file, for the Controls button (greyed while there is no installation).
     Returns 1 after OK, QUIT_GAME after the Quit button, else 0."""
     values = pc_settings.load(kit)
+    activate = c.WM_APP + 1
 
     display = configparser.ConfigParser(interpolation=None)
     display_path = kit / "display.ini"
@@ -151,7 +152,7 @@ def edit_settings(parent, kit, game=None, controls=None, live=True):
                 mine = gui.GetWindowRect(hwnd)
                 gui.SetWindowPos(hwnd, c.HWND_TOPMOST, (left + right - mine[2] + mine[0]) // 2,
                                  (top + bottom - mine[3] + mine[1]) // 2, 0, 0, c.SWP_NOSIZE)
-                gui.SetForegroundWindow(hwnd)
+                gui.PostMessage(hwnd, activate, 0, 0)
             except gui.error:
                 pass
         show_page(hwnd, False)
@@ -199,7 +200,14 @@ def edit_settings(parent, kit, game=None, controls=None, live=True):
                 gui.MessageBox(hwnd, str(error), "Saros settings", c.MB_OK | c.MB_ICONWARNING)
         return 1
 
-    callbacks = {c.WM_INITDIALOG: initialize, c.WM_COMMAND: command,
+    def foreground(hwnd, *_):
+        try:
+            gui.SetForegroundWindow(hwnd)
+        except gui.error:
+            pass
+        return 0
+
+    callbacks = {activate: foreground, c.WM_INITDIALOG: initialize, c.WM_COMMAND: command,
                  c.WM_CLOSE: lambda hwnd, *_: gui.EndDialog(hwnd, 0)}
     return gui.DialogBoxIndirect(gui.GetModuleHandle(None), settings_template(bool(game), live), parent, callbacks)
 
