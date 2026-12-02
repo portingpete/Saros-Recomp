@@ -167,10 +167,10 @@ index ccfb26a..9fdd3a0 100644
          return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..0c29315
+index 0000000..717f7fc
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,1415 @@
+@@ -0,0 +1,1620 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -229,6 +229,14 @@ index 0000000..0c29315
 +constexpr std::size_t EnumLeftImage = 0x4c0;
 +constexpr std::size_t EnumRightText = 0x4c8;
 +constexpr std::size_t EnumRightImage = 0x4d0;
++constexpr std::size_t SliderValueText = 0x4c8;
++constexpr std::size_t SliderOverlay = 0x4d0;
++constexpr std::size_t SliderThumbnail = 0x4d8;
++constexpr std::size_t SliderSizeBoxValue = 0x4e0;
++constexpr std::size_t SliderProgressImage = 0x4e8;
++constexpr std::size_t SliderToggleActive = 0x4f0;
++constexpr std::size_t SliderToggleInactive = 0x4f8;
++constexpr std::size_t SliderToggleable = 0x510;
 +constexpr std::uint32_t PadCross = 0x4000;
 +
 +struct Object {
@@ -291,7 +299,9 @@ index 0000000..0c29315
 +Object *geometry = nullptr, *localSize = nullptr, *localToViewport = nullptr, *viewportSize = nullptr;
 +Object *slateLibrary = nullptr, *layoutLibrary = nullptr, *visible = nullptr, *enabled = nullptr, *focus = nullptr;
 +constexpr std::uintptr_t HmqAccept = 0x17ee690;
++constexpr std::uintptr_t HmqImageSetProgress = 0xdb5d1a;
 +using Accept = bool APS5_VABI (*)(Object*, int);
++using SetProgressFn = void APS5_VABI (*)(Object*, float);
 +struct Point { double x, y; };
 +struct Geometry { alignas(8) std::uint8_t data[56]; };
 +void Call(Object*, Object*, void*);
@@ -416,9 +426,10 @@ index 0000000..0c29315
 +    return add.slot ? button : nullptr;
 +}
 +
-+enum Command { Select = 1, Back, BindKey, BindMouse, Tab, Open };
++enum Command { Select = 1, Back, BindKey, BindMouse, Tab, Open, SetSlider = 7 };
 +constexpr int TabCount = 5;
 +constexpr int RowCount = 32;
++constexpr int SliderRowCount = 8;
 +constexpr int TitleUnits = 48;
 +constexpr int TabUnits = 32;
 +constexpr int LabelUnits = 64;
@@ -426,23 +437,25 @@ index 0000000..0c29315
 +constexpr int DescUnits = 256;
 +constexpr int KindEnum = 0;
 +constexpr int KindAction = 1;
++constexpr int KindSlider = 2;
 +constexpr int FlagModified = 1;
 +
 +struct MenuRowData {
 +    std::int32_t kind;
 +    std::int32_t flags;
++    std::int32_t sliderPermille;
 +    char16_t label[LabelUnits];
 +    char16_t value[ValueUnits];
 +    char16_t description[DescUnits];
 +};
 +
 +struct MenuChannel {
-+    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab;
++    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab, liveFov;
 +    char16_t headerTitle[TitleUnits];
 +    char16_t tabNames[TabCount][TabUnits];
 +    MenuRowData rows[RowCount];
 +};
-+static_assert(sizeof(MenuChannel) == 25288);
++static_assert(sizeof(MenuChannel) == 25420);
 +
 +MenuChannel* channel() {
 +    static MenuChannel* const memory = []() -> MenuChannel* {
@@ -461,7 +474,7 @@ index 0000000..0c29315
 +Object *setVisibility = nullptr, *getVisibility = nullptr, *clearChildren = nullptr;
 +Object *addChildOverlay = nullptr, *overlayHAlign = nullptr, *overlayVAlign = nullptr;
 +Object *addChildHBox = nullptr, *hboxSetSize = nullptr, *hboxSetHAlign = nullptr, *hboxSetVAlign = nullptr;
-+Object *scrollIntoView = nullptr, *getScrollOffset = nullptr, *setScrollOffset = nullptr, *setRenderOpacity = nullptr;
++Object *scrollIntoView = nullptr, *getScrollOffset = nullptr, *setScrollOffset = nullptr, *setRenderOpacity = nullptr, *setWidthOverride = nullptr;
 +Object *userWidgetClass = nullptr, *panelClass = nullptr, *buttonClass = nullptr, *scrollBoxClass = nullptr;
 +Object *textBlockClass = nullptr, *richTextClass = nullptr, *enumClass = nullptr, *sliderClass = nullptr, *settingsPageClass = nullptr;
 +Object *enumNavigate = nullptr, *sliderNavigate = nullptr;
@@ -480,7 +493,9 @@ index 0000000..0c29315
 +std::array<Object*, TabCount> tabInactiveTexts{};
 +std::array<Object*, TabCount> tabActiveTexts{};
 +std::array<std::u16string, TabCount> lastTabLabels{};
-+std::array<Object*, RowCount> pcRows{};
++std::array<Object*, RowCount> pcEnumRows{};
++std::array<Object*, SliderRowCount> pcSliderRows{};
++std::array<Object*, RowCount> activeRows{};
 +std::array<Object*, RowCount> rowPips{};
 +std::array<std::u16string, RowCount> lastLabels{};
 +std::array<std::u16string, RowCount> lastValues{};
@@ -499,6 +514,13 @@ index 0000000..0c29315
 +bool pcMenuFailed = false;
 +int activeTabIndex = 0;
 +int displayedTabs = TabCount;
++int draggingSliderRow = -1;
++int lastDragPermille = -1;
++int pendingDragRow = -1;
++int pendingDragPermille = -1;
++int lastChannelFov = std::getenv("SAROS_CAMERA_FOV") ? std::atoi(std::getenv("SAROS_CAMERA_FOV")) : 0;
++std::atomic<float> requestedFov{std::getenv("SAROS_CAMERA_FOV") ? static_cast<float>(std::atoi(std::getenv("SAROS_CAMERA_FOV"))) : 0.0f};
++std::atomic<bool> fovDirty{false};
 +
 +std::atomic<unsigned> pulseButton{0};
 +std::atomic<ULONGLONG> pulseUntil{0};
@@ -816,7 +838,13 @@ index 0000000..0c29315
 +        }
 +    }
 +
-+    // Replace template rows inside VerticalBox_Settings with our 32-row pool.
++    // Find an existing SliderSettingWidget template before clearing VerticalBox_Settings.
++    Object* sliderTemplate = sliderClass ? findFirstChild(settingsBox, sliderClass) : nullptr;
++    if (!sliderTemplate && sliderClass && overlayContent) {
++        sliderTemplate = findFirstChild(overlayContent, sliderClass);
++    }
++
++    // Replace template rows inside VerticalBox_Settings with our 32 enum rows and up to 8 slider rows.
 +    if (clearChildren) Call(settingsBox, clearChildren, nullptr);
 +    for (int i = 0; i < RowCount; ++i) {
 +        struct { Object* context; Object* type; Object* player; Object* result; } cr{pcPage, enumTemplate->type, nullptr, nullptr};
@@ -836,15 +864,39 @@ index 0000000..0c29315
 +            return true;
 +        });
 +        visibility(row, 1);
-+        pcRows[i] = row;
++        pcEnumRows[i] = row;
++
++        if (i < SliderRowCount && sliderTemplate && sliderTemplate->type) {
++            struct { Object* context; Object* type; Object* player; Object* result; } sr{pcPage, sliderTemplate->type, nullptr, nullptr};
++            Call(widgetLibrary, functionCreate, &sr);
++            if (Object* srow = sr.result) {
++                struct { Object* content; Object* slot; } sadd{srow, nullptr};
++                Call(settingsBox, functionAddChild, &sadd);
++                if (sadd.slot) {
++                    auto* sbytes = reinterpret_cast<std::uint8_t*>(srow);
++                    sbytes[0x488] = 1; // bEditable
++                    sbytes[SliderToggleable] = 0;
++                    visibility(field(srow, SliderToggleActive), 1);
++                    visibility(field(srow, SliderToggleInactive), 1);
++                    visibility(field(srow, SliderThumbnail), 1);
++                    if (Object* sizeBox = field(srow, SliderSizeBoxValue); sizeBox && setWidthOverride) {
++                        float w = 96.0f;
++                        Call(sizeBox, setWidthOverride, &w);
++                    }
++                    visibility(srow, 1);
++                    pcSliderRows[i] = srow;
++                }
++            }
++        }
 +    }
 +
-+    std::fprintf(stderr, "[pc-menu] cloned SettingsMenu header=%p tabs=%d page=%p scroll=%p desc=%p arrowMask=0x%x rows=%zu\n",
++    std::fprintf(stderr, "[pc-menu] cloned SettingsMenu header=%p tabs=%d page=%p scroll=%p desc=%p arrowMask=0x%x rows=%zu sliders=%zu\n",
 +                 static_cast<void*>(pcHeaderRichText), origTabs, static_cast<void*>(pcPage),
 +                 static_cast<void*>(pcScrollBox), static_cast<void*>(pcDescText),
 +                 static_cast<unsigned>(arrowMask),
-+                 static_cast<std::size_t>(std::count_if(pcRows.begin(), pcRows.end(), [](Object* r) { return r != nullptr; })));
-+    return pcRows[0] != nullptr;
++                 static_cast<std::size_t>(std::count_if(pcEnumRows.begin(), pcEnumRows.end(), [](Object* r) { return r != nullptr; })),
++                 static_cast<std::size_t>(std::count_if(pcSliderRows.begin(), pcSliderRows.end(), [](Object* r) { return r != nullptr; })));
++    return pcEnumRows[0] != nullptr;
 +}
 +
 +void updateInfoPanel(int i) {
@@ -863,12 +915,13 @@ index 0000000..0c29315
 +void selectRow(int i, bool ensureVisible) {
 +    if (displayed <= 0 || i < 0 || i >= displayed) return;
 +    selection = i;
-+    if (focus && pcRows[i]) Call(pcRows[i], focus, nullptr);
-+    if (rowPips[i]) visibility(rowPips[i], 1);
++    Object* row = activeRows[i];
++    if (focus && row) Call(row, focus, nullptr);
++    if (row == pcEnumRows[i] && rowPips[i]) visibility(rowPips[i], 1);
 +    updateInfoPanel(i);
-+    if (ensureVisible && pcScrollBox && scrollIntoView && pcRows[i]) {
++    if (ensureVisible && pcScrollBox && scrollIntoView && row) {
 +        struct { Object* widget; std::uint8_t animate; std::uint8_t dest; std::uint8_t pad[2]; float padding; } args{
-+            pcRows[i], 0, 0, {}, 0.0f
++            row, 0, 0, {}, 0.0f
 +        };
 +        Call(pcScrollBox, scrollIntoView, &args);
 +    }
@@ -899,7 +952,9 @@ index 0000000..0c29315
 +    tabActiveOverlays.fill(nullptr);
 +    tabInactiveTexts.fill(nullptr);
 +    tabActiveTexts.fill(nullptr);
-+    pcRows.fill(nullptr);
++    pcEnumRows.fill(nullptr);
++    pcSliderRows.fill(nullptr);
++    activeRows.fill(nullptr);
 +    rowPips.fill(nullptr);
 +    for (auto& entry : lastTabLabels) entry.clear();
 +    for (auto& entry : lastLabels) entry.clear();
@@ -919,10 +974,25 @@ index 0000000..0c29315
 +    displayed = 0;
 +    selection = 0;
 +    activeTabIndex = 0;
++    draggingSliderRow = -1;
++    lastDragPermille = -1;
++    pendingDragRow = -1;
++    pendingDragPermille = -1;
++}
++
++void setSliderVisualProgress(Object* row, float progress) {
++    if (Object* img = field(row, SliderProgressImage)) {
++        reinterpret_cast<SetProgressFn>(HmqImageSetProgress)(img, std::clamp(progress, 0.0f, 1.0f));
++    }
 +}
 +
 +void showResponse(MenuChannel& m) {
 +    if (!pauseScreen || !setVisibility || !getVisibility) return;
++    if (m.liveFov != lastChannelFov) {
++        lastChannelFov = m.liveFov;
++        requestedFov.store(m.liveFov >= 60 && m.liveFov <= 120 ? static_cast<float>(m.liveFov) : 0.0f);
++        fovDirty.store(true);
++    }
 +    if (m.state == 0) {
 +        if (showing) {
 +            if (pcMenu) visibility(pcMenu, 1);
@@ -931,6 +1001,10 @@ index 0000000..0c29315
 +        }
 +        showing = false;
 +        pcState.store(0);
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
 +        pressedRow = hoveredRow = nullptr;
 +        return;
 +    }
@@ -969,10 +1043,23 @@ index 0000000..0c29315
 +
 +    displayed = std::clamp<int>(m.count, 0, RowCount);
 +    for (int i = 0; i < RowCount; ++i) {
-+        Object* row = pcRows[i];
-+        if (!row) continue;
++        Object* erow = pcEnumRows[i];
++        Object* srow = (i < SliderRowCount) ? pcSliderRows[i] : nullptr;
 +        if (i < displayed) {
 +            const auto& r = m.rows[i];
++            const bool isSlider = (r.kind == KindSlider && srow != nullptr);
++            Object* row = isSlider ? srow : erow;
++            Object* twin = isSlider ? erow : srow;
++            if (twin) visibility(twin, 1);
++            if (!row) {
++                activeRows[i] = nullptr;
++                continue;
++            }
++            if (activeRows[i] != row) {
++                activeRows[i] = row;
++                lastLabels[i].clear();
++                lastValues[i].clear();
++            }
 +            rowKinds[i] = r.kind;
 +            rowTitles[i] = r.label;
 +            rowDescs[i] = r.description;
@@ -980,16 +1067,32 @@ index 0000000..0c29315
 +                label(row, r.label);
 +                lastLabels[i] = r.label;
 +            }
-+            if (lastValues[i] != r.value) {
-+                setTextBlock(field(row, EnumValueText), rowValueSlots[i], r.value);
-+                lastValues[i] = r.value;
++            if (isSlider) {
++                if (lastValues[i] != r.value) {
++                    setTextBlock(field(row, SliderValueText), rowValueSlots[i], r.value);
++                    lastValues[i] = r.value;
++                }
++                setSliderVisualProgress(row, static_cast<float>(r.sliderPermille) / 10000.0f);
++            } else {
++                if (lastValues[i] != r.value) {
++                    setTextBlock(field(row, EnumValueText), rowValueSlots[i], r.value);
++                    lastValues[i] = r.value;
++                }
++                setRowArrowsVisible(row, r.kind == KindEnum);
 +            }
-+            setRowArrowsVisible(row, r.kind == KindEnum);
 +            visibility(field(row, SettingModified), (r.flags & FlagModified) ? 0 : 1);
 +            visibility(row, 0);
 +        } else {
-+            visibility(row, 1);
++            activeRows[i] = nullptr;
++            if (erow) visibility(erow, 1);
++            if (srow) visibility(srow, 1);
 +        }
++    }
++    if (tabChanged) {
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
 +    }
 +    if (tabChanged && pcScrollBox && setScrollOffset) {
 +        float zero = 0.0f;
@@ -1051,6 +1154,7 @@ index 0000000..0c29315
 +        getScrollOffset = Find("GetScrollOffset", "ScrollBox", "Function");
 +        setScrollOffset = Find("SetScrollOffset", "ScrollBox", "Function");
 +        setRenderOpacity = Find("SetRenderOpacity", "Widget", "Function");
++        setWidthOverride = Find("SetWidthOverride", "SizeBox", "Function");
 +        geometry = Find("GetCachedGeometry", "Widget", "Function");
 +    }
 +    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
@@ -1133,11 +1237,13 @@ index 0000000..0c29315
 +}
 +
 +void UpdateCamera(void* world, bool gameplay) {
-+    static const float fov = std::getenv("SAROS_CAMERA_FOV") ? static_cast<float>(std::atoi(std::getenv("SAROS_CAMERA_FOV"))) : 0.0f;
++    const float fov = requestedFov.load();
++    const bool dirty = fovDirty.load();
++    static bool fovLocked = false;
 +    static const bool steady = std::getenv("SAROS_DISABLE_CAMERA_SHAKE") != nullptr;
 +    static const bool direct = std::getenv("SAROS_DIRECT_MOUSE") != nullptr;
 +    static const bool clockTest = std::getenv("SAROS_PC_TIMING_CHECK") != nullptr;
-+    if ((!steady && !fov && !direct && !clockTest) || !world || !installed.load()) return;
++    if ((!steady && !fov && !dirty && !fovLocked && !direct && !clockTest) || !world || !installed.load()) return;
 +    using Clock = std::chrono::steady_clock;
 +    static Clock::time_point retry{};
 +    static Object *library = nullptr, *getPlayer = nullptr, *getCamera = nullptr, *setFov = nullptr, *stopShake = nullptr, *readFov = nullptr;
@@ -1189,7 +1295,7 @@ index 0000000..0c29315
 +                         std::chrono::duration<double>(now.time_since_epoch()).count());
 +        }
 +    }
-+    if (!steady && !fov) return;
++    if (!steady && !fov && !dirty && !fovLocked) return;
 +    PlayerQuery camera{world, 0, 0, nullptr};
 +    Call(library, getCamera, &camera);
 +    if (!camera.result) return;
@@ -1198,18 +1304,36 @@ index 0000000..0c29315
 +        Call(camera.result, stopShake, &immediately);
 +    }
 +    static Object* lastCamera = nullptr;
-+    if (fov >= 60 && fov <= 120 && (camera.result != lastCamera || Clock::now() >= retry)) {
-+        retry = Clock::now() + std::chrono::seconds(1);
++    const bool applyCustomFov = (fov >= 60.0f && fov <= 120.0f) && (dirty || camera.result != lastCamera || Clock::now() >= retry);
++    const bool unlockFov = (fov == 0.0f) && fovLocked;
++    if (applyCustomFov || unlockFov) {
++        if (applyCustomFov) retry = Clock::now() + std::chrono::seconds(1);
 +        PlayerQuery player{world, 0, 0, nullptr};
 +        Call(library, getPlayer, &player);
 +        if (player.result) {
-+            float angle = 0.0f;
-+            Call(camera.result, readFov, &angle);
-+            if (angle != fov) { float wanted = fov; Call(player.result, setFov, &wanted); }
-+            if (camera.result != lastCamera) {
++            if (unlockFov) {
++                float zero = 0.0f;
++                Call(player.result, setFov, &zero);
++                fovLocked = false;
++                fovDirty.store(false);
++                float angle = 0.0f;
 +                Call(camera.result, readFov, &angle);
-+                std::fprintf(stderr, "[pc-camera] requested %.0f measured %.1f\n", fov, angle);
++                std::fprintf(stderr, "[pc-camera] restored game camera FOV measured %.1f\n", angle);
 +                lastCamera = camera.result;
++            } else {
++                float angle = 0.0f;
++                Call(camera.result, readFov, &angle);
++                if (angle != fov || dirty) {
++                    float wanted = fov;
++                    Call(player.result, setFov, &wanted);
++                }
++                fovLocked = true;
++                fovDirty.store(false);
++                if (dirty || camera.result != lastCamera) {
++                    Call(camera.result, readFov, &angle);
++                    std::fprintf(stderr, "[pc-camera] requested %.0f measured %.1f\n", fov, angle);
++                    lastCamera = camera.result;
++                }
 +            }
 +        }
 +    }
@@ -1271,6 +1395,23 @@ index 0000000..0c29315
 +    return nullptr;
 +}
 +
++bool sliderPermilleAt(Object* row, Point point, bool requireInsideTrack, int& outPermille) {
++    if (!row) return false;
++    Point first{}, last{};
++    if (!boundsOf(field(row, SliderOverlay), first, last) && !boundsOf(field(row, SliderProgressImage), first, last)) {
++        return false;
++    }
++    const double width = last.x - first.x;
++    if (!(width > 0.0)) return false;
++    if (requireInsideTrack) {
++        const double margin = width * 0.04;
++        if (point.x < first.x - margin || point.x > last.x + margin) return false;
++    }
++    const double fraction = std::clamp((point.x - first.x) / width, 0.0, 1.0);
++    outPermille = static_cast<int>(std::lround(fraction * 10000.0));
++    return true;
++}
++
 +Object* rowAt(double x, double y) {
 +    if (!pauseScreen || !geometry || !localSize || !localToViewport || !viewportSize ||
 +        !slateLibrary || !layoutLibrary) return nullptr;
@@ -1287,7 +1428,7 @@ index 0000000..0c29315
 +        const bool clipped = pcScrollBox && boundsOf(pcScrollBox, sFirst, sLast);
 +        if (!clipped || (point.x >= sFirst.x && point.x < sLast.x && point.y >= sFirst.y && point.y < sLast.y)) {
 +            for (int i = 0; i < displayed; ++i) {
-+                Object* row = pcRows[i];
++                Object* row = activeRows[i];
 +                if (row && widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
 +            }
 +        }
@@ -1401,20 +1542,51 @@ index 0000000..0c29315
 +    accept(row, 1);
 +    accept(row, 0);
 +}
++void sendSliderPermille(int idx, Object* srow, int permille, bool sendIfSame) {
++    setSliderVisualProgress(srow, static_cast<float>(permille) / 10000.0f);
++    if (!sendIfSame && permille == lastDragPermille && !(pendingDragRow == idx && pendingDragPermille >= 0)) return;
++    if (!waiting) {
++        lastDragPermille = permille;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++        command(SetSlider, idx, permille);
++    } else {
++        pendingDragRow = idx;
++        pendingDragPermille = permille;
++    }
++}
 +}
 +
 +bool PausePointer(double x, double y, PointerAction action) {
 +    // Construct, destruct and pointer dispatch run on the game thread. A native click can
 +    // synchronously destroy the screen, so never hold buttonsMutex while invoking it.
 +    if (!pauseScreen) return false;
-+    if (action == PointerAction::Cancel) { bindingPress = false; pressedRow = nullptr; hoveredRow = nullptr; return false; }
++    if (action == PointerAction::Cancel) {
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++        bindingPress = false;
++        pressedRow = nullptr;
++        hoveredRow = nullptr;
++        return false;
++    }
 +    Object* row = rowAt(x, y);
-+    if (row != hoveredRow) {
++    if (action == PointerAction::Move && showing && draggingSliderRow >= 0 && draggingSliderRow < displayed) {
++        if (Object* srow = activeRows[draggingSliderRow]) {
++            int permille = 0;
++            if (sliderPermilleAt(srow, lastPointer, false, permille)) {
++                sendSliderPermille(draggingSliderRow, srow, permille, false);
++            }
++        }
++        return true;
++    }
++    if (row != hoveredRow && draggingSliderRow < 0) {
 +        hoveredRow = row;
 +        if (row && showing) {
-+            auto it = std::find(pcRows.begin(), pcRows.begin() + displayed, row);
-+            if (it != pcRows.begin() + displayed) {
-+                selectRow(static_cast<int>(it - pcRows.begin()), false);
++            auto it = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++            if (it != activeRows.begin() + displayed) {
++                selectRow(static_cast<int>(it - activeRows.begin()), false);
 +            } else if (focus) {
 +                Call(row, focus, nullptr);
 +            }
@@ -1425,8 +1597,33 @@ index 0000000..0c29315
 +    if (action == PointerAction::Down) {
 +        pressedRow = row;
 +        bindingPress = pcState.load() == 2 && !row;
++        if (showing && row) {
++            auto rit = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++            if (rit != activeRows.begin() + displayed) {
++                const int idx = static_cast<int>(rit - activeRows.begin());
++                if (rowKinds[idx] == KindSlider) {
++                    int permille = 0;
++                    if (sliderPermilleAt(row, lastPointer, true, permille)) {
++                        draggingSliderRow = idx;
++                        sendSliderPermille(idx, row, permille, true);
++                    }
++                    return true;
++                }
++            }
++        }
 +    }
 +    if (action == PointerAction::Up) {
++        if (showing && draggingSliderRow >= 0) {
++            const int idx = std::exchange(draggingSliderRow, -1);
++            if (idx >= 0 && idx < displayed && activeRows[idx]) {
++                int permille = 0;
++                if (sliderPermilleAt(activeRows[idx], lastPointer, false, permille)) {
++                    sendSliderPermille(idx, activeRows[idx], permille, false);
++                }
++            }
++            pressedRow = nullptr;
++            return true;
++        }
 +        auto* down = std::exchange(pressedRow, nullptr);
 +        if (std::exchange(bindingPress, false) && pcState.load() == 2 && !row) {
 +            command(BindMouse, selection, 1);
@@ -1443,9 +1640,10 @@ index 0000000..0c29315
 +                    command(Tab, static_cast<int>(tit - pcTabs.begin()), 0);
 +                    return true;
 +                }
-+                auto rit = std::find(pcRows.begin(), pcRows.begin() + displayed, row);
-+                if (rit != pcRows.begin() + displayed) {
-+                    const int idx = static_cast<int>(rit - pcRows.begin());
++                auto rit = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++                if (rit != activeRows.begin() + displayed) {
++                    const int idx = static_cast<int>(rit - activeRows.begin());
++                    if (rowKinds[idx] == KindSlider) return true;
 +                    int arg = 1;
 +                    if (rowKinds[idx] == KindEnum &&
 +                        (contains(field(row, EnumLeftText), lastPointer) || contains(field(row, EnumLeftImage), lastPointer))) {
@@ -1475,6 +1673,13 @@ index 0000000..0c29315
 +        }
 +    }
 +    if (!pauseScreen || waiting) return;
++    if (showing && pendingDragPermille >= 0 && pendingDragRow >= 0 && pendingDragRow < displayed) {
++        const int targetRow = std::exchange(pendingDragRow, -1);
++        const int targetPermille = std::exchange(pendingDragPermille, -1);
++        lastDragPermille = targetPermille;
++        command(SetSlider, targetRow, targetPermille);
++        return;
++    }
 +    if (retryOpen) {
 +        auto* m = channel();
 +        if (m && m->state != 0) {
@@ -1509,7 +1714,7 @@ index 0000000..0c29315
 +    } else if (key == VK_UP || key == VK_DOWN) {
 +        if (displayed > 0) selectRow((selection + (key == VK_DOWN ? 1 : displayed - 1)) % displayed, true);
 +    } else {
-+        command(Select, selection, key == VK_LEFT ? -1 : 1);
++        command(Select, selection, key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : 0);
 +    }
 +}
 +

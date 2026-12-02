@@ -55,7 +55,7 @@ class LauncherCompatibility(unittest.TestCase):
             self.assertEqual(active_tab, 0)
             self.assertEqual(path.read_bytes(), original)
 
-            mode_row = next(i for i, r in enumerate(rows) if r[5] == "mode")
+            mode_row = next(i for i, r in enumerate(rows) if r[6] == "mode")
             menu.command(5, 1, 0)
             self.assertEqual(path.read_bytes(), original)
             menu.command(5, 0, 0)
@@ -81,10 +81,52 @@ class LauncherCompatibility(unittest.TestCase):
                 self.assertEqual(active_tab, tab_idx)
                 self.assertEqual(len(tab_names), ingame_menu.TABS)
                 self.assertLessEqual(len(rows), ingame_menu.ROWS)
-                for _label, _val, _kind, _flags, desc, tok in rows:
+                for _label, _val, _kind, _flags, _permille, desc, tok in rows:
                     self.assertTrue(desc.strip())
                     visited.add(tok)
             self.assertTrue(set(ingame_menu.OPTIONS) | set(ingame_menu.ACTIONS) <= visited)
+
+    def test_native_fov_slider_sets_clamps_and_resets_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            menu = ingame_menu.Menu(kit, kit, (3440, 1440))
+            menu.command(6, 0, 0)
+            menu.command(5, 1, 0)  # GRAPHICS tab
+            rows = menu.view()[3]
+            fov_idx, fov_row = next((i, r) for i, r in enumerate(rows) if r[6] == "fov")
+            self.assertEqual(fov_row[1], "Default")
+            self.assertEqual(fov_row[2], ingame_menu.KIND_SLIDER)
+            self.assertEqual(fov_row[3], 0)  # live (no FLAG_RESTART), unmodified
+            self.assertEqual(fov_row[4], 0)
+
+            # arg=0 no-op for sliders; arg=-1 clamps at Default without wrapping to 120
+            menu.command(1, fov_idx, 0)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "default")
+            menu.command(1, fov_idx, -1)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "default")
+
+            # Set to max via SetSlider (10000 -> 120), verify clamping on +1, then step -1 -> 119
+            menu.command(7, fov_idx, 10000)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "120")
+            menu.command(1, fov_idx, 1)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "120")
+            menu.command(1, fov_idx, -1)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "119")
+
+            # 62 keys (default, 60..120): index 36 ("95") is round(36 * 10000 / 61) == 5902
+            menu.command(7, fov_idx, 5902)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "95")
+            fov_row = menu.view()[3][fov_idx]
+            self.assertEqual(fov_row[1], "95°")
+            self.assertEqual(fov_row[3], ingame_menu.FLAG_MODIFIED)
+
+            # Slide all the way left (0) resets to "default" ("Default")
+            menu.command(7, fov_idx, 0)
+            self.assertEqual(pc_settings.load(kit)["graphics", "fov"], "default")
+            fov_row = menu.view()[3][fov_idx]
+            self.assertEqual(fov_row[1], "Default")
+            self.assertEqual(fov_row[3], 0)
+            self.assertEqual(fov_row[4], 0)
 
     def test_native_binding_appends_mouse_and_cancels_capture(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -95,7 +137,7 @@ class LauncherCompatibility(unittest.TestCase):
 
             def select(token):
                 rows = menu.view()[3]
-                row = next(i for i, r in enumerate(rows) if r[5] == token)
+                row = next(i for i, r in enumerate(rows) if r[6] == token)
                 return menu.command(1, row, 1)
 
             menu.command(6, 0, 0)

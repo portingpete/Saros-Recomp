@@ -54,8 +54,8 @@ def game_window(exe):
 TABS, ROWS = 5, 32
 TITLE_UNITS, TAB_UNITS = 48, 32
 LABEL_UNITS, VALUE_UNITS, DESC_UNITS = 64, 64, 256
-HEADER = struct.Struct("<10i")
-ROW_HEADER = struct.Struct("<2i")
+HEADER = struct.Struct("<11i")
+ROW_HEADER = struct.Struct("<3i")
 HEADER_TITLE_OFFSET = HEADER.size
 TAB_NAMES_OFFSET = HEADER_TITLE_OFFSET + TITLE_UNITS * 2
 ROWS_OFFSET = TAB_NAMES_OFFSET + TABS * TAB_UNITS * 2
@@ -64,6 +64,8 @@ BYTES = ROWS_OFFSET + ROWS * ROW_BYTES
 
 KIND_ENUM = 0
 KIND_ACTION = 1
+KIND_SLIDER = 2
+SLIDERS = {"fov"}
 FLAG_MODIFIED = 1
 FLAG_RESTART = 2
 
@@ -81,7 +83,7 @@ DESCRIPTIONS = {
     "refresh_rate": "Request a specific refresh rate when using Exclusive fullscreen mode.",
     "vsync": "Synchronize presentation with monitor vertical blanking to prevent screen tearing.",
     "frame_limit": "Cap the maximum rendered frame rate. Higher limits may also raise the guest flip clock after restart.",
-    "fov": "Adjust the horizontal gameplay camera field of view in degrees.",
+    "fov": "Adjust the horizontal gameplay camera field of view in degrees. Slide all the way left for the default game camera.",
     "anti_aliasing": "Select edge smoothing and temporal upsampling method.",
     "texture_filter": "Override texture magnification and mipmap filtering on world and character surfaces.",
     "anisotropic": "Improve clarity of textures viewed at shallow angles.",
@@ -130,7 +132,7 @@ class Menu:
             return label, choices, value, True, False
         option = OPTIONS[key]
         value = pc_settings.load(self.kit)[option.section, key]
-        restart = not pc_settings.is_live(option) or key == "frame_limit"
+        restart = False if key in SLIDERS else (not pc_settings.is_live(option) or key == "frame_limit")
         modified = value != option.default
         return option.label, option.choices, value, restart, modified
 
@@ -175,7 +177,7 @@ class Menu:
         return f"{base}\n\n{note}" if base else note
 
     def view(self):
-        """Return (header_title, tab_names, active_tab, rows) where each row is (label, value, kind, flags, description, token)."""
+        """Return (header_title, tab_names, active_tab, rows) where each row is (label, value, kind, flags, slider_permille, description, token)."""
         tab_names = [spec[0] for spec in TAB_SPECS]
         if self.capture:
             action_label = ACTIONS[self.action]
@@ -183,20 +185,20 @@ class Menu:
             desc = (f"Press any keyboard key or mouse button to {mode_text} for {action_label}.\n\n"
                     "Press Escape or select Cancel to keep current bindings.")
             return ("PRESS A KEY OR MOUSE BUTTON", tab_names, self.active_tab, [
-                ("Cancel", "", KIND_ACTION, 0, desc, "back"),
+                ("Cancel", "", KIND_ACTION, 0, 0, desc, "back"),
             ])
         if self.subpage == "binding":
             action_label = ACTIONS[self.action]
             bound = controls_dialog.read(self.controls).get(self.action, [])
             bound_text = controls_dialog.shown(bound)
             return (f"PC SETTINGS - {action_label.upper()}", tab_names, self.active_tab, [
-                ("Change binding", bound_text, KIND_ACTION, 0,
+                ("Change binding", bound_text, KIND_ACTION, 0, 0,
                  f"Replace all current bindings for {action_label}. Current: {bound_text}.\n\nApplies immediately.", "replace"),
-                ("Add alternate binding", "", KIND_ACTION, 0,
+                ("Add alternate binding", "", KIND_ACTION, 0, 0,
                  f"Add a secondary keyboard key or mouse button without removing {bound_text}.\n\nApplies immediately.", "append"),
-                ("Clear bindings", "", KIND_ACTION, 0,
+                ("Clear bindings", "", KIND_ACTION, 0, 0,
                  f"Remove all keyboard and mouse bindings assigned to {action_label}.\n\nApplies immediately.", "clear"),
-                ("Back", "", KIND_ACTION, 0, "Return to the Key Bindings list.", "back"),
+                ("Back", "", KIND_ACTION, 0, 0, "Return to the Key Bindings list.", "back"),
             ])
         _, _, keys = TAB_SPECS[self.active_tab]
         if keys is None:
@@ -209,6 +211,7 @@ class Menu:
                     bound_text,
                     KIND_ACTION,
                     0,
+                    0,
                     f"Select to change, add an alternate binding, or clear bindings for {action_label}.\n\nCurrent: {bound_text}. Applies immediately.",
                     action_key,
                 ))
@@ -217,11 +220,22 @@ class Menu:
         for key in keys:
             name, choices, value, restart, modified = self.setting(key)
             flags = (FLAG_MODIFIED if modified else 0) | (FLAG_RESTART if restart else 0)
+            if key in SLIDERS:
+                option_keys = list(choices)
+                idx = option_keys.index(value) if value in option_keys else 0
+                permille = round(idx * 10000 / max(1, len(option_keys) - 1))
+                value_text = "Default" if value == "default" else choices.get(value, value)
+                entry_kind = KIND_SLIDER
+            else:
+                permille = 0
+                value_text = choices.get(value, value)
+                entry_kind = KIND_ENUM
             rows.append((
                 name,
-                choices.get(value, value),
-                KIND_ENUM,
+                value_text,
+                entry_kind,
                 flags,
+                permille,
                 self._description(key, restart),
                 key,
             ))
@@ -266,10 +280,22 @@ class Menu:
                 self.capture = None
             return 2 if self.capture else 1
         _, _, _, entries = self.view()
-        if kind != 1 or not (0 <= row < len(entries)):
+        if not (0 <= row < len(entries)):
+            return 2 if self.capture else 1
+        entry_kind, token = entries[row][2], entries[row][6]
+        if kind == 7:  # SetSlider
+            if entry_kind == KIND_SLIDER:
+                self.selection = row
+                _, choices, _, _, _ = self.setting(token)
+                keys = list(choices)
+                if keys:
+                    clamped = max(0, min(10000, arg))
+                    idx = max(0, min(len(keys) - 1, round(clamped * (len(keys) - 1) / 10000)))
+                    self.change(token, keys[idx])
+            return 2 if self.capture else 1
+        if kind != 1:
             return 2 if self.capture else 1
         self.selection = row
-        _, _, entry_kind, _, _, token = entries[row]
         if token == "back":
             return self.back()
         if self.subpage == "binding":
@@ -283,6 +309,14 @@ class Menu:
             self.action = token
             self.subpage = "binding"
             self.selection = 0
+        elif entry_kind == KIND_SLIDER:
+            if arg != 0:
+                _, choices, value, _, _ = self.setting(token)
+                keys = list(choices)
+                if keys:
+                    idx = keys.index(value) if value in keys else 0
+                    next_idx = max(0, min(len(keys) - 1, idx + (-1 if arg < 0 else 1)))
+                    self.change(token, keys[next_idx])
         else:
             _, choices, value, _, _ = self.setting(token)
             keys = list(choices)
@@ -319,6 +353,8 @@ def watch(kit, play, stop, size, channel):
             state = 1
             header_title, tab_names, active_tab, rows = menu.view()
             error_title = f"Could not apply setting: {error}"
+        fov_val = pc_settings.load(kit)["graphics", "fov"]
+        live_fov = 0 if fov_val == "default" else int(fov_val)
         if state:
             if error_title:
                 header_title = "COULD NOT APPLY SETTING"
@@ -327,11 +363,11 @@ def watch(kit, play, stop, size, channel):
             for t in range(TABS):
                 t_off = TAB_NAMES_OFFSET + t * TAB_UNITS * 2
                 channel[t_off:t_off + TAB_UNITS * 2] = _encode_utf16(tab_names[t] if t < len(tab_names) else "", TAB_UNITS)
-            for i, (label, value, entry_kind, flags, desc, _) in enumerate(rows):
+            for i, (label, value, entry_kind, flags, permille, desc, _) in enumerate(rows):
                 if error_title:
                     desc = error_title
                 r_off = ROWS_OFFSET + i * ROW_BYTES
-                ROW_HEADER.pack_into(channel, r_off, entry_kind, flags)
+                ROW_HEADER.pack_into(channel, r_off, entry_kind, flags, permille)
                 l_off = r_off + ROW_HEADER.size
                 v_off = l_off + LABEL_UNITS * 2
                 d_off = v_off + VALUE_UNITS * 2
@@ -339,9 +375,9 @@ def watch(kit, play, stop, size, channel):
                 channel[v_off:d_off] = _encode_utf16(value, VALUE_UNITS)
                 channel[d_off:d_off + DESC_UNITS * 2] = _encode_utf16(desc, DESC_UNITS)
             sel = max(0, min(menu.selection, len(rows) - 1)) if rows else 0
-            struct.pack_into("<5i", channel, 20, len(rows), state, sel, len(tab_names), active_tab)
+            struct.pack_into("<6i", channel, 20, len(rows), state, sel, len(tab_names), active_tab, live_fov)
         else:
-            struct.pack_into("<5i", channel, 20, 0, 0, 0, 0, 0)
+            struct.pack_into("<6i", channel, 20, 0, 0, 0, 0, 0, live_fov)
         # Publish last. The game holds off sending another command until it consumes this response.
         struct.pack_into("<i", channel, 16, sequence)
         handled = sequence
