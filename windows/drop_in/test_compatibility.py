@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from drop_in import controls_dialog, pc_display, pc_settings, play, prompt_icons
+from drop_in import ingame_menu, controls_dialog, pc_display, pc_settings, play, prompt_icons
 import recompile_guest as guest
 
 
@@ -39,6 +39,69 @@ class LauncherCompatibility(unittest.TestCase):
             game.poll.side_effect = lambda: None if elapsed < 120 else 0
             windowed_client.run_windowed([], ".", {})
             resize.assert_called_once_with(123, windows, client_size=(2560, 1440))
+
+    def test_native_display_menu_changes_only_on_value_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            path = kit / "display.ini"
+            original = b"[display]\nmode = exclusive\npreset = 3440x1440\n[input]\naim = controller\n"
+            path.write_bytes(original)
+            menu = ingame_menu.Menu(kit, kit, (3440, 1440))
+
+            def select(action):
+                row = next(i for i, (_, key) in enumerate(menu.view()) if key == action)
+                return menu.command(1, row, 1)
+
+            select("Display")
+            select("mode")
+            self.assertEqual(path.read_bytes(), original)
+            select("back")
+            self.assertEqual(path.read_bytes(), original)
+            select("mode")
+            select("borderless")
+            self.assertEqual(menu.display().get("display", "mode"), "borderless")
+            self.assertEqual(menu.display().get("input", "aim"), "controller")
+            self.assertEqual(menu.display().get("display", "preset"), "3440x1440")
+
+    def test_native_menu_reaches_every_option_and_binding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            (kit / "anyps5-input.ini").write_text("R2 = MOUSE:Left\n")
+            menu = ingame_menu.Menu(kit, kit, (3440, 1440))
+            visited = set()
+            for group in [*ingame_menu.GROUPS, "bindings"]:
+                menu.command(6, 0, 0)
+                row = next(i for i, (_, key) in enumerate(menu.view()) if key == group)
+                menu.command(1, row, 1)
+                while True:
+                    rows = menu.view()
+                    self.assertLessEqual(len(rows), ingame_menu.ROWS)
+                    visited.update(key for _, key in rows)
+                    if not any(key == "next" for _, key in rows):
+                        break
+                    menu.command(1, next(i for i, (_, key) in enumerate(rows) if key == "next"), 1)
+            self.assertTrue(set(ingame_menu.OPTIONS) | set(ingame_menu.ACTIONS) <= visited)
+
+    def test_native_binding_appends_mouse_and_cancels_capture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder)
+            controls = kit / "anyps5-input.ini"
+            controls.write_text("LeftStickUp = KEY:W\nR2 = MOUSE:Left\n")
+            menu = ingame_menu.Menu(kit, kit, (2560, 1440))
+
+            def select(action):
+                row = next(i for i, (_, key) in enumerate(menu.view()) if key == action)
+                return menu.command(1, row, 1)
+
+            select("bindings")
+            select("LeftStickUp")
+            self.assertEqual(select("append"), 2)
+            menu.command(4, 0, 4)
+            self.assertEqual(controls_dialog.read(controls)["LeftStickUp"], ["KEY:W", "MOUSE:X1"])
+            select("replace")
+            menu.command(2, 0, 0)
+            self.assertEqual(controls_dialog.read(controls)["LeftStickUp"], ["KEY:W", "MOUSE:X1"])
+            self.assertEqual(controls_dialog.read(controls)["R2"], ["MOUSE:Left"])
 
     def test_resized_title_checks_every_other_byte(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pc_display, "SIZE_WORDS", (7, 17)):

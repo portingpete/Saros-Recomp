@@ -40,8 +40,12 @@ def resize(pid, find_windows, timeout=5.0, *, client_size=(WIDTH, HEIGHT)):
         if win32process.GetWindowThreadProcessId(hwnd)[1] != pid: raise RuntimeError('window owner changed before resize')
         signed_style = ctypes.c_int32(style).value
         win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, signed_style)
-        win32gui.SetWindowPos(hwnd, 0, 0, 0, rect.right-rect.left, rect.bottom-rect.top,
-                              win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER | win32con.SWP_FRAMECHANGED)
+        monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+        left, top, right, bottom = win32api.GetMonitorInfo(monitor)["Monitor"]
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        win32gui.SetWindowPos(hwnd, 0, left + max(0, (right-left-width)//2),
+                              top + max(0, (bottom-top-height)//2), width, height,
+                              win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER | win32con.SWP_FRAMECHANGED)
         deadline = time.monotonic() + timeout
         while True:
             client = win32gui.GetClientRect(hwnd)
@@ -74,29 +78,16 @@ def _windows(pid):
 
 def run_windowed(command, installation, env, *, output=None, size=(WIDTH, HEIGHT)):
     with subprocess.Popen(command, cwd=installation, env=env, stdout=output, stderr=subprocess.STDOUT if output else None) as game:
-        deadline = time.monotonic() + 90
-        configured = False
-        next_check = time.monotonic()
-        # Shader warm-up can finish minutes after process creation. Start watching eagerly,
-        # but keep looking for the first real window for as long as the game is alive.
-        while game.poll() is None and (not configured or time.monotonic() < deadline):
-            if time.monotonic() >= next_check:
-                matches = [h for h, title, visible in _windows(game.pid)
-                           if visible and ("saros" in title.lower() or "ppsa07631" in title.lower())]
-                if len(matches) == 1:
-                    x, y, right, bottom = win32gui.GetClientRect(matches[0])
-                    if not configured or (right-x, bottom-y) != size:
-                        try:
-                            resize(game.pid, _windows, client_size=size)
-                        except (OSError, RuntimeError) as error:
-                            if game.poll() is None:
-                                print(f"Window resize unavailable: {error}")
-                            break
-                        if not configured:
-                            deadline = max(deadline, time.monotonic() + 5.0)
-                        configured = True
-                next_check = time.monotonic() + 2.0
+        # Discover the window even after a long shader warm-up. Once the initial size is set,
+        # the player owns it, including any subsequent fullscreen toggle.
+        while game.poll() is None:
+            if any(visible and ("saros" in title.lower() or "ppsa07631" in title.lower())
+                   for _, title, visible in _windows(game.pid)):
+                try:
+                    resize(game.pid, _windows, client_size=size)
+                except (OSError, RuntimeError) as error:
+                    if game.poll() is None:
+                        print(f"Window resize unavailable: {error}")
+                break
             time.sleep(0.25)
-        if game.poll() is None and not configured:
-            print(f"The launcher could not verify the {size[0]} x {size[1]} window.")
         return game.wait()

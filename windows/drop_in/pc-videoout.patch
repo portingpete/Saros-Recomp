@@ -45,10 +45,10 @@ index 007c3d8..6b75b0c 100644
      "MouseInput.cpp.obj",
 diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
 new file mode 100644
-index 0000000..9fd5f1f
+index 0000000..6209fea
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,21 @@
 +#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +
@@ -56,6 +56,10 @@ index 0000000..9fd5f1f
 +
 +namespace GameUi {
 +
++void TickMenu();
++bool InSettings();
++unsigned MenuButtons();
++bool MenuMessage(unsigned msg, std::uintptr_t wp, std::intptr_t lp);
 +void Pad(std::uint32_t buttons);
 +void UpdateCamera(void* world, bool gameplay);
 +bool MouseDelta(double dx, double dy);
@@ -66,32 +70,94 @@ index 0000000..9fd5f1f
 +}
 +
 +#endif
+diff --git a/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp b/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+index 77cd62f..da1d3e0 100644
+--- a/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
++++ b/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+@@ -92,6 +92,7 @@ private:
+     Port0Presence::Mode port0Mode;
+     Port0Presence::Presence port0;
+     bool padCaptured = false;
++    bool nativeMenuInput = false;
+     bool hostFocusSynced = false;
+     SDL_hid_device* haptics = nullptr;
+     std::atomic<bool> hapticsRunning{false};
 diff --git a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
-index ccfb26a..c33257c 100644
+index ccfb26a..9fdd3a0 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
-@@ -126,13 +126,18 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
+@@ -126,13 +126,35 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
          request.w = 2560;
          request.h = 1440;
          request.refresh_rate = 120;
+-        SDL_DisplayMode supported{};
+-        if (SDL_GetClosestDisplayMode(displayIndex, &request, &supported) &&
+-            supported.w == request.w && supported.h == request.h && supported.refresh_rate == request.refresh_rate &&
+-            SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
 +        if (const char* size = std::getenv("APS5_OUTPUT_RESOLUTION")) {
 +            int w = 0, h = 0;
 +            if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { request.w = w; request.h = h; }
 +        }
 +        if (const char* hz = std::getenv("SAROS_DISPLAY_HZ")) request.refresh_rate = std::atoi(hz);
-         SDL_DisplayMode supported{};
-         if (SDL_GetClosestDisplayMode(displayIndex, &request, &supported) &&
--            supported.w == request.w && supported.h == request.h && supported.refresh_rate == request.refresh_rate &&
-+            supported.w == request.w && supported.h == request.h && (!request.refresh_rate || supported.refresh_rate == request.refresh_rate) &&
-             SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
++        // SDL's closest-mode search can pick another refresh rate for identical dimensions.
++        // Enumerate exact modes first, then let the driver choose for an unspecified rate.
++        SDL_DisplayMode supported{}, desktop{};
++        SDL_GetDesktopDisplayMode(displayIndex, &desktop);
++        bool found = false;
++        for (int i = 0; i < SDL_GetNumDisplayModes(displayIndex); ++i) {
++            SDL_DisplayMode candidate{};
++            if (SDL_GetDisplayMode(displayIndex, i, &candidate) != 0 ||
++                candidate.w != request.w || candidate.h != request.h ||
++                (request.refresh_rate && candidate.refresh_rate != request.refresh_rate)) continue;
++            supported = candidate;
++            found = true;
++            if (candidate.format == desktop.format && (request.refresh_rate || candidate.refresh_rate == desktop.refresh_rate)) break;
++        }
++        if (!found && desktop.w == request.w && desktop.h == request.h &&
++            (!request.refresh_rate || request.refresh_rate == desktop.refresh_rate)) {
++            supported = desktop;
++            found = true;
++        }
++        if (found && SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
              fullscreenFlag = SDL_WINDOW_FULLSCREEN;
          } else {
 -            std::fprintf(stderr, "[saros-display] exclusive 2560x1440@120 unavailable, using borderless desktop\n");
-+            std::fprintf(stderr, "[saros-display] requested exclusive mode unavailable, using borderless desktop\n");
++            std::fprintf(stderr, "[saros-display] exclusive %dx%d@%d unavailable (matched=%d, %s), using desktop\n",
++                         request.w, request.h, request.refresh_rate, found, SDL_GetError());
              SDL_SetWindowDisplayMode(window, nullptr);
              require(SDL_SetWindowFullscreen(window, fullscreenFlag) == 0, SDL_GetError());
          }
-@@ -284,6 +289,7 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
+@@ -174,6 +196,7 @@ SDL_Window* DisplayWindow::Handle() const {
+ void DisplayWindow::ToggleFullscreen() {
+     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
+     fullscreen->Toggle();
++    std::fprintf(stderr, "[saros-display] fullscreen shortcut: %s\n", hostWindow->IsFullscreen() ? "on" : "off");
+     fullscreen->Refresh(MouseIsOpen_nid_no_patch() || SarosMenuCursor::PointerMode());
+ }
+ 
+@@ -223,7 +246,20 @@ void DisplayWindow::UpdateTitle() {
+         SDL_SetWindowTitle(window, text);
+         titleSet = now;
+     }
+-    if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch() || SarosMenuCursor::PointerMode());
++    const bool menuPointer = SarosMenuCursor::PointerMode();
++    if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch() || menuPointer);
++    static const bool tracePointer = std::getenv("SAROS_MENU_CURSOR_TRACE") != nullptr;
++    if (tracePointer) {
++        static int last = -1;
++        const auto flags = SDL_GetWindowFlags(window);
++        const int state = (menuPointer ? 1 : 0) | (SDL_GetRelativeMouseMode() ? 2 : 0) |
++                          ((flags & SDL_WINDOW_FULLSCREEN) ? 4 : 0) | (SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE ? 8 : 0);
++        if (state != last) {
++            last = state;
++            std::fprintf(stderr, "[pc-pointer] menu=%d relative=%d fullscreen=%d cursor=%d\n",
++                         !!(state & 1), !!(state & 2), !!(state & 4), !!(state & 8));
++        }
++    }
+ #ifdef _WIN32
+     SarosNativeScale::update(frameNum);
+ #endif
+@@ -284,6 +320,7 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
  std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::uintptr_t wParam, std::intptr_t lParam, std::uintptr_t subclassId, std::uintptr_t referenceData) {
  #ifdef _WIN32
      static_cast<void>(subclassId);
@@ -101,10 +167,10 @@ index ccfb26a..c33257c 100644
          return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..295ef94
+index 0000000..a561e77
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,834 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -116,7 +182,10 @@ index 0000000..295ef94
 +#include <mutex>
 +#include <array>
 +#include <chrono>
++#include <cmath>
 +#include <utility>
++#include <algorithm>
++#include <string>
 +#include <atomic>
 +#include <cstdio>
 +#include <cstdlib>
@@ -257,7 +326,7 @@ index 0000000..295ef94
 +    if (functionCreate != nullptr) return true;
 +    Object* create = Find("Create", "WidgetBlueprintLibrary", "Function");
 +    Object* addChild = Find("AddChild", "PanelWidget", "Function");
-+    Object* setText = Find("SetText", "TextBlock", "Function");
++    Object* setText = Find("SetText", "HmqTextBlock", "Function");
 +    Object* toText = Find("Conv_StringToText", "KismetTextLibrary", "Function");
 +    widgetLibrary = Find("Default__WidgetBlueprintLibrary", "", "WidgetBlueprintLibrary");
 +    textLibrary = Find("Default__KismetTextLibrary", "", "KismetTextLibrary");
@@ -312,6 +381,134 @@ index 0000000..295ef94
 +    return add.slot ? button : nullptr;
 +}
 +
++enum Command { Select = 1, Back, BindKey, BindMouse, Open = 6 };
++constexpr int RowCount = 9;
++struct MenuChannel {
++    LONG sequence, command, row, argument, done, count, state, selection;
++    char16_t labels[RowCount][96];
++};
++static_assert(sizeof(MenuChannel) == 32 + RowCount * 192);
++
++MenuChannel* channel() {
++    static MenuChannel* const memory = []() -> MenuChannel* {
++        wchar_t name[100]{};
++        const auto len = GetEnvironmentVariableW(L"SAROS_NATIVE_MENU", name, 100);
++        if (!len || len >= 100) return nullptr;
++        HANDLE map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
++        if (!map) return nullptr;
++        auto* view = static_cast<MenuChannel*>(MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(MenuChannel)));
++        CloseHandle(map);
++        return view;
++    }();
++    return memory;
++}
++
++std::array<Object*, RowCount> pcRows{};
++std::array<std::u16string, RowCount> lastLabels{};
++std::array<std::uint8_t, RowCount> originalVisibility{};
++Object *setVisibility = nullptr, *getVisibility = nullptr;
++Object *userWidgetClass = nullptr, *panelClass = nullptr, *buttonClass = nullptr;
++Object *enumClass = nullptr, *sliderClass = nullptr, *enumNavigate = nullptr, *sliderNavigate = nullptr;
++std::atomic<unsigned> pulseButton{0};
++std::atomic<ULONGLONG> pulseUntil{0};
++int wantedTab = -1, lastTab = -1;
++ULONGLONG tabDeadline = 0, nextTabPress = 0;
++Point lastPointer{};
++bool bindingPress = false;
++bool isA(Object* object, Object* type) {
++    if (!object || !type) return false;
++    for (auto* cls = object->type; cls; cls = field(cls, 0x40)) if (cls == type) return true;
++    return false;
++}
++void pulse(unsigned button) {
++    pulseButton.store(button);
++    pulseUntil.store(GetTickCount64() + 90);
++}
++std::atomic<int> pcState{0}, queuedInput{0};
++std::atomic<ULONGLONG> openUntil{0}, pauseUntil{0};
++std::atomic<bool> hasPause{false};
++LONG waiting = 0;
++int selection = 1, displayed = 0;
++bool showing = false;
++
++void command(Command kind, int row = 0, int argument = 0) {
++    auto* m = channel();
++    if (!m || waiting) return;
++    m->command = kind;
++    m->row = row;
++    m->argument = argument;
++    waiting = InterlockedIncrement(&m->sequence);
++}
++void visibility(Object* row, std::uint8_t value) {
++    if (row) Call(row, setVisibility, &value);
++}
++void label(Object* row, const char16_t* name) {
++    // Transfer the initialized FText return slot to ProcessEvent. Its assignment releases the
++    // previous value; the button owns the resulting reference after the transfer back.
++    auto* text = reinterpret_cast<Text*>(reinterpret_cast<std::uint8_t*>(row) + ButtonText);
++    int length = static_cast<int>(std::char_traits<char16_t>::length(name)) + 1;
++    struct { String in; Text out; } args{{name, length, length}, *text};
++    Call(textLibrary, functionToText, &args);
++    *text = args.out;
++    if (auto* title = field(row, ButtonTitle)) Call(title, functionSetText, text);
++}
++void selectRow(int i) {
++    if (i < 1 || i >= displayed) return;
++    selection = i;
++    if (focus && pcRows[i]) Call(pcRows[i], focus, nullptr);
++}
++void resetPage() {
++    pcState.store(0);
++    queuedInput.store(0);
++    wantedTab = -1;
++    bindingPress = false;
++    pcRows.fill(nullptr);
++    for (auto& entry : lastLabels) entry.clear();
++    showing = false;
++    displayed = 0;
++}
++void showResponse(MenuChannel& m) {
++    if (!pauseScreen || !setVisibility || !getVisibility) return;
++    if (m.state == 0) {
++        if (showing) {
++            for (auto* row : pcRows) visibility(row, 1);
++            for (int i = 0; i < RowCount; ++i) visibility(pauseRows[i], originalVisibility[i]);
++            if (focus && settingsButton) Call(settingsButton, focus, nullptr);
++        }
++        showing = false;
++        pcState.store(0);
++        pressedRow = hoveredRow = nullptr;
++        return;
++    }
++    if (!showing) {
++        for (auto*& row : pcRows) {
++            if (!row) {
++                row = AddButton(pauseScreen, u" ", 2);
++                if (!row) return;
++                visibility(row, 1);
++            }
++        }
++        for (int i = 0; i < RowCount; ++i) {
++            if (pauseRows[i]) Call(pauseRows[i], getVisibility, &originalVisibility[i]);
++            visibility(pauseRows[i], 1); // ESlateVisibility::Collapsed
++        }
++        showing = true;
++    }
++    displayed = std::clamp<int>(m.count, 0, RowCount);
++    for (int i = 0; i < RowCount; ++i) {
++        if (i < displayed && lastLabels[i] != m.labels[i]) {
++            label(pcRows[i], m.labels[i]);
++            lastLabels[i] = m.labels[i];
++        }
++        visibility(pcRows[i], i >= displayed ? 1 : i == 0 ? 3 : 0);
++    }
++    bindingPress = false;
++    pcState.store(m.state);
++    selectRow(m.selection);
++    pressedRow = hoveredRow = nullptr;
++    std::fprintf(stderr, "[pc-settings] native page: %ls (%d rows)\n", reinterpret_cast<const wchar_t*>(m.labels[0]), displayed);
++}
++
 +void APS5_VABI HookConstruct(Object* screen) {
 +    originalConstruct(screen);
 +    if (!Resolve()) return;
@@ -321,6 +518,7 @@ index 0000000..295ef94
 +    settingsButton = settings;
 +    quitButton = quit;
 +    pauseScreen = screen;
++    hasPause.store(true);
 +    for (std::size_t i = 0; i < 7; ++i) pauseRows[i] = field(screen, ScreenResume + i * sizeof(Object*));
 +    pauseRows[7] = settings;
 +    pauseRows[8] = quit;
@@ -333,6 +531,15 @@ index 0000000..295ef94
 +        visible = Find("IsVisible", "Widget", "Function");
 +        enabled = Find("GetIsEnabled", "Widget", "Function");
 +        focus = Find("SetFocus", "Widget", "Function");
++        userWidgetClass = Find("UserWidget", "", "Class");
++        panelClass = Find("PanelWidget", "", "Class");
++        buttonClass = Find("HmqButtonWidget", "", "Class");
++        enumClass = Find("EnumSettingWidget", "", "Class");
++        sliderClass = Find("SliderSettingWidget", "", "Class");
++        enumNavigate = Find("HandleNavigation", "EnumSettingWidget", "Function");
++        sliderNavigate = Find("HandleNavigation", "SliderSettingWidget", "Function");
++        setVisibility = Find("SetVisibility", "Widget", "Function");
++        getVisibility = Find("GetVisibility", "Widget", "Function");
 +        geometry = Find("GetCachedGeometry", "Widget", "Function");
 +    }
 +    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
@@ -342,6 +549,9 @@ index 0000000..295ef94
 +    {
 +        std::lock_guard lock(buttonsMutex);
 +        if (pauseScreen == screen) {
++            resetPage();
++            hasPause.store(false);
++            openUntil.store(0);
 +            pauseRows.fill(nullptr);
 +            pauseScreen = settingsButton = quitButton = hoveredRow = pressedRow = nullptr;
 +        }
@@ -497,21 +707,7 @@ index 0000000..295ef94
 +namespace {
 +void choose(Object* button) {
 +    if (button == settingsButton) {
-+        wchar_t name[96]{};
-+        DWORD length = GetEnvironmentVariableW(L"SAROS_SETTINGS_EVENT", name, 96);
-+        DWORD launcher = 0;
-+        if (length > 0 && length < 96 && swscanf(name, L"SarosSettingsPanel-%lu", &launcher) == 1 && launcher) {
-+            HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
-+            if (event) {
-+                AllowSetForegroundWindow(launcher);
-+                const BOOL sent = SetEvent(event);
-+                CloseHandle(event);
-+                std::fprintf(stderr, sent ? "[pc-menu] settings requested from launcher %lu\n" :
-+                                            "[pc-menu] could not signal launcher %lu\n", launcher);
-+            } else {
-+                std::fprintf(stderr, "[pc-menu] launcher event unavailable: %lu\n", GetLastError());
-+            }
-+        }
++        openUntil.store(GetTickCount64() + 2000);
 +    } else {
 +        SDL_Event quit{};
 +        quit.type = SDL_QUIT;
@@ -521,26 +717,169 @@ index 0000000..295ef94
 +
 +// Coordinates from the platform are fractions of the presented game image. Unreal's LocalToViewport
 +// accounts for the active viewport, widget transforms and DPI, including the centered ultrawide HUD.
-+Object* rowAt(double x, double y) {
-+    if (!pauseScreen || !geometry || !localSize || !localToViewport || !viewportSize ||
-+        !slateLibrary || !layoutLibrary || !widgetFlag(field(pauseScreen, ScreenMainOverlay), visible)) return nullptr;
-+    struct { Object* world; Point size; } view{pauseScreen, {}};
-+    Call(layoutLibrary, viewportSize, &view);
-+    x *= view.size.x;
-+    y *= view.size.y;
-+    for (auto* row : pauseRows) {
-+        if (!widgetFlag(row, visible) || !widgetFlag(row, enabled)) continue;
-+        struct { Geometry geom; Point size; } size{};
-+        Call(row, geometry, &size.geom);
-+        Call(slateLibrary, localSize, &size);
-+        struct { Object* world; Geometry geom; Point local, pixel, viewport; } bounds{pauseScreen, size.geom, {}, {}, {}};
-+        Call(slateLibrary, localToViewport, &bounds);
-+        const Point first = bounds.pixel;
-+        bounds.local = size.size;
-+        Call(slateLibrary, localToViewport, &bounds);
-+        if (x >= first.x && y >= first.y && x < bounds.pixel.x && y < bounds.pixel.y) return row;
++bool boundsOf(Object* row, Point& first, Point& last) {
++    if (!row) return false;
++    struct { Geometry geom; Point size; } size{};
++    Call(row, geometry, &size.geom);
++    Call(slateLibrary, localSize, &size);
++    struct { Object* world; Geometry geom; Point local, pixel, viewport; } bounds{pauseScreen, size.geom, {}, {}, {}};
++    Call(slateLibrary, localToViewport, &bounds);
++    first = bounds.pixel;
++    bounds.local = size.size;
++    Call(slateLibrary, localToViewport, &bounds);
++    last = bounds.pixel;
++    return last.x > first.x && last.y > first.y;
++}
++
++bool contains(Object* row, Point point) {
++    Point first{}, last{};
++    return boundsOf(row, first, last) && point.x >= first.x && point.y >= first.y &&
++           point.x < last.x && point.y < last.y;
++}
++
++struct Objects { Object** data; int count, capacity; };
++Objects arrayAt(Object* object, int offset) {
++    return *reinterpret_cast<Objects*>(reinterpret_cast<std::uint8_t*>(object) + offset);
++}
++
++// Walk only the visible branch under the pointer. Slots are visited front to back so
++// a scrolled-out row or covered page cannot activate through its parent.
++Object* hitChild(Object* widget, Point point, int depth) {
++    if (!widget || depth > 48 || !widgetFlag(widget, visible) || !widgetFlag(widget, enabled) ||
++        !contains(widget, point)) return nullptr;
++    if (isA(widget, buttonClass) || NameIs(widget, "ButtonGuide_Back") || NameIs(widget, "ButtonGuide_ResetSettings")) {
++        return widget;
++    }
++    if (isA(widget, userWidgetClass)) {
++        auto* tree = field(widget, 0x268);
++        return tree ? hitChild(field(tree, 0x30), point, depth + 1) : nullptr;
++    }
++    if (isA(widget, panelClass)) {
++        auto slots = arrayAt(widget, 0x168);
++        if (slots.data && slots.count <= 2048) {
++            for (int i = slots.count - 1; i >= 0; --i) {
++                if (slots.data[i]) if (auto* hit = hitChild(field(slots.data[i], 0x30), point, depth + 1)) return hit;
++            }
++        }
 +    }
 +    return nullptr;
++}
++
++Object* rowAt(double x, double y) {
++    if (!pauseScreen || !geometry || !localSize || !localToViewport || !viewportSize ||
++        !slateLibrary || !layoutLibrary) return nullptr;
++    struct { Object* world; Point size; } view{pauseScreen, {}};
++    Call(layoutLibrary, viewportSize, &view);
++    const Point point{x * view.size.x, y * view.size.y};
++    lastPointer = point;
++    if (!showing && !widgetFlag(field(pauseScreen, ScreenMainOverlay), visible))
++        return hitChild(pauseScreen, point, 0);
++    for (auto* row : (showing ? pcRows : pauseRows)) {
++        if (showing && row == pcRows[0]) continue;
++        if (widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
++    }
++    return nullptr;
++}
++
++Object* tabGroup() {
++    auto* settings = pauseScreen ? field(pauseScreen, 0x590) : nullptr;
++    return widgetFlag(settings, visible) ? field(settings, 0x3b8) : nullptr;
++}
++void advanceTab() {
++    if (wantedTab < 0) return;
++    auto* group = tabGroup();
++    const auto now = GetTickCount64();
++    if (!group || now >= tabDeadline) { wantedTab = -1; return; }
++    auto tabs = arrayAt(group, 0x3b8);
++    if (!tabs.data || wantedTab >= tabs.count || tabs.count > 32) { wantedTab = -1; return; }
++    int active = static_cast<int>(std::find(tabs.data, tabs.data + tabs.count, field(group, 0x3c8)) - tabs.data);
++    if (active == wantedTab || active == tabs.count) { wantedTab = -1; return; }
++    if (active != lastTab && now >= nextTabPress) {
++        pulse(active < wantedTab ? 0x800 : 0x400);
++        nextTabPress = now + 180;
++        lastTab = active;
++    }
++}
++void nativeClick(Object* row) {
++    if (NameIs(row, "ButtonGuide_Back")) { pulse(0x2000); return; }
++    if (NameIs(row, "ButtonGuide_ResetSettings")) { pulse(0x8000); return; }
++    if (auto* group = tabGroup()) {
++        auto tabs = arrayAt(group, 0x3b8);
++        if (tabs.data && tabs.count > 0 && tabs.count <= 32) {
++            auto it = std::find(tabs.data, tabs.data + tabs.count, row);
++            if (it != tabs.data + tabs.count) {
++                wantedTab = static_cast<int>(it - tabs.data);
++                lastTab = -1;
++                tabDeadline = GetTickCount64() + 2000;
++                return;
++            }
++        }
++    }
++    Object* nav = isA(row, enumClass) ? enumNavigate : isA(row, sliderClass) ? sliderNavigate : nullptr;
++    if (nav) {
++        auto navigate = [&](bool left) {
++            struct { std::uint8_t direction; Object* result; } args{static_cast<std::uint8_t>(left ? 0 : 1), nullptr};
++            Call(row, nav, &args);
++        };
++        if (nav == enumNavigate) {
++            // EnumSettingWidget supplies separate text/image variants of its left arrow.
++            navigate(contains(field(row, 0x4b8), lastPointer) || contains(field(row, 0x4c0), lastPointer));
++            return;
++        }
++        // Use the slider track geometry (Overlay_Slider, falling back to Image_Progress).
++        // The thumbnail can be collapsed even when the track is active. Support both
++        // curve-backed and linear SliderSettingWidget ranges via HandleNavigation.
++        const auto* bytes = reinterpret_cast<const std::uint8_t*>(row);
++        if (bytes[0x488] != 1) return;
++        Point first{}, last{};
++        if (!boundsOf(field(row, 0x4d0), first, last) && !boundsOf(field(row, 0x4e8), first, last)) return;
++        const double width = last.x - first.x;
++        const double margin = width * 0.02;
++        if (lastPointer.x < first.x - margin || lastPointer.x > last.x + margin) return;
++        const double fraction = std::clamp((lastPointer.x - first.x) / width, 0.0, 1.0);
++        Object* curve = field(row, 0x530);
++        if (bytes[0x515] == 1 && curve && (curve->flags & (1u << 30)) == 0) {
++            std::int32_t steps = 0;
++            std::memcpy(&steps, bytes + 0x538, sizeof(steps));
++            if (steps < 2) return;
++            const auto current = [bytes] {
++                std::int32_t step = 0;
++                std::memcpy(&step, bytes + 0x558, sizeof(step));
++                return step;
++            };
++            const int target = std::clamp<int>(static_cast<int>(std::lround(fraction * (steps - 1))), 0, steps - 1);
++            const bool left = target < current();
++            for (int i = 0; i < std::min<int>(steps, 1024); ++i) {
++                const int before = current();
++                if (before == target) break;
++                navigate(left);
++                const int after = current();
++                if (after == before || (left ? after <= target : after >= target)) break;
++            }
++            return;
++        }
++        const auto number = [bytes](int offset) {
++            double value = 0.0;
++            std::memcpy(&value, bytes + offset, sizeof(value));
++            return value;
++        };
++        const double low = number(0x518), high = number(0x520);
++        if (!(high > low)) return;
++        const double step = std::abs(number(0x528));
++        const double target = low + fraction * (high - low);
++        const bool left = target < number(0x540);
++        for (int i = 0; i < 1024; ++i) {
++            const double before = number(0x540);
++            if (std::abs(target - before) <= step * 0.5) break;
++            navigate(left);
++            const double after = number(0x540);
++            if (after == before || (left ? after <= target : after >= target)) break;
++        }
++        return;
++    }
++    const auto accept = reinterpret_cast<Accept>(HmqAccept);
++    accept(row, 1);
++    accept(row, 0);
 +}
 +}
 +
@@ -548,33 +887,114 @@ index 0000000..295ef94
 +    // Construct, destruct and pointer dispatch run on the game thread. A native click can
 +    // synchronously destroy the screen, so never hold buttonsMutex while invoking it.
 +    if (!pauseScreen) return false;
-+    if (action == PointerAction::Cancel) { pressedRow = nullptr; hoveredRow = nullptr; return false; }
++    if (action == PointerAction::Cancel) { bindingPress = false; pressedRow = nullptr; hoveredRow = nullptr; return false; }
 +    Object* row = rowAt(x, y);
 +    if (row != hoveredRow) {
 +        hoveredRow = row;
-+        if (row && focus) Call(row, focus, nullptr);
++        if (row && showing) selectRow(static_cast<int>(std::find(pcRows.begin(), pcRows.end(), row) - pcRows.begin()));
++        else if (row && focus) Call(row, focus, nullptr);
 +    }
-+    if (action == PointerAction::Down) pressedRow = row;
++    if (action == PointerAction::Down) {
++        pressedRow = row;
++        bindingPress = pcState.load() == 2 && !row;
++    }
 +    if (action == PointerAction::Up) {
 +        auto* down = std::exchange(pressedRow, nullptr);
++        if (std::exchange(bindingPress, false) && pcState.load() == 2 && !row) {
++            command(BindMouse, selection, 1);
++            return true;
++        }
 +        if (down && down == row) {
-+            if (row == settingsButton || row == quitButton) choose(row);
++            if (showing) command(Select, selection, 1);
++            else if (row == settingsButton || row == quitButton) choose(row);
++            else nativeClick(row);
++        }
++        return showing || row || down;
++    }
++    return showing || row != nullptr;
++}
++
++// UI mutations and all Unreal calls stay on the game thread.
++void TickMenu() {
++    advanceTab();
++    if (waiting) {
++        auto* m = channel();
++        if (InterlockedCompareExchange(&m->done, 0, 0) == waiting) {
++            waiting = 0;
++            if (pauseScreen) showResponse(*m);
++        }
++    }
++    if (!pauseScreen || waiting) return;
++    if (openUntil.exchange(0) >= GetTickCount64() && !showing) {
++        command(Open);
++        return;
++    }
++    int key = queuedInput.exchange(0);
++    if (!showing || !key) return;
++    if (key >= 0x2000) command(BindMouse, selection, key - 0x2000);
++    else if (key >= 0x1000) command(BindKey, selection, key - 0x1000);
++    else if (key == VK_ESCAPE || key == VK_F2) command(Back);
++    else if (key == VK_UP || key == VK_DOWN) {
++        if (displayed > 1) selectRow(1 + (selection - 1 + (key == VK_DOWN ? 1 : displayed - 2)) % (displayed - 1));
++    } else command(Select, selection, key == VK_LEFT ? -1 : 1);
++}
++
++bool InSettings() { return pcState.load() != 0; }
++unsigned MenuButtons() {
++    const auto now = GetTickCount64();
++    if (now < pauseUntil.load()) return 8;
++    return now < pulseUntil.load() ? pulseButton.load() : 0;
++}
++
++bool MenuMessage(unsigned msg, std::uintptr_t wp, std::intptr_t lp) {
++    const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
++    const bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
++    if (wp == VK_F2 && (down || up) && installed.load()) {
++        if (down && !(lp & (1LL << 30))) {
++            if (InSettings()) queuedInput.store(VK_ESCAPE);
 +            else {
-+                // HmqButtonWidget's own InputAction_Accept callback delivers click sound and delegate.
-+                const auto accept = reinterpret_cast<Accept>(HmqAccept);
-+                accept(row, 1);
-+                accept(row, 0);
++                openUntil.store(GetTickCount64() + 2500);
++                if (!hasPause.load()) pauseUntil.store(GetTickCount64() + 150);
 +            }
 +        }
-+        return row || down;
++        return true;
 +    }
-+    return row != nullptr;
++    const int state = pcState.load();
++    if (!state) return false;
++    if (state == 2 && (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN)) {
++        queuedInput.store(0x2000 + (msg == WM_RBUTTONDOWN ? 2 :
++                           msg == WM_MBUTTONDOWN ? 3 : HIWORD(wp) == XBUTTON1 ? 4 : 5));
++        return true;
++    }
++    if (!down && !up) return false;
++    if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
++        if (wp == VK_F4 || wp == VK_TAB) return false;
++    }
++    if (state != 2 && wp != VK_ESCAPE && wp != VK_UP && wp != VK_DOWN && wp != VK_LEFT &&
++        wp != VK_RIGHT && wp != VK_RETURN && wp != VK_SPACE) return false;
++    if (down && !(lp & (1LL << 30))) {
++        if (state == 2 && wp != VK_ESCAPE) queuedInput.store(0x1000 + ((lp >> 16) & 511));
++        else if (wp == VK_ESCAPE || wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_RETURN)
++            queuedInput.store(static_cast<int>(wp));
++        else if (wp == VK_SPACE) queuedInput.store(VK_RETURN);
++    }
++    return true;
 +}
 +
 +void Pad(std::uint32_t buttons) {
 +    Install();
-+    const bool confirm = (buttons & ~lastButtons & PadCross) != 0;
++    const auto pressed = buttons & ~lastButtons;
++    const bool confirm = (pressed & PadCross) != 0;
 +    lastButtons = buttons;
++    if (pcState.load()) {
++        if (pressed & (0x2000 | 8)) queuedInput.store(VK_ESCAPE);
++        else if (pressed & PadCross) queuedInput.store(VK_RETURN);
++        else if (pressed & 0x10) queuedInput.store(VK_UP);
++        else if (pressed & 0x40) queuedInput.store(VK_DOWN);
++        else if (pressed & 0x80) queuedInput.store(VK_LEFT);
++        else if (pressed & 0x20) queuedInput.store(VK_RIGHT);
++        return;
++    }
 +    if (!confirm || !installed.load()) return;
 +    std::lock_guard lock(buttonsMutex);
 +    for (auto* row : {settingsButton, quitButton}) {
@@ -617,8 +1037,26 @@ index 3111e63..79a3c90 100644
          return requests;
      }
      if (event.type == SDL_MOUSEWHEEL) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp b/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
+index 4e876ba..28c6049 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
+@@ -1,3 +1,4 @@
++#include "SarosMenuCursor.hpp"
+ #include "prx/libSceVideoOut/include/MouseInput.hpp"
+ #include "prx/libSceMouse/include/MouseState.hpp"
+ #include "prx/libSceIme/include/ModalDialog.hpp"
+@@ -98,7 +99,7 @@ void MouseInput::SetPadOwnsMouse(bool owns) {
+ }
+ 
+ bool MouseInput::CaptureWanted(bool allowed) const {
+-    return allowed && focused && MouseIsOpen_nid_no_patch();
++    return allowed && focused && !SarosMenuCursor::PointerMode() && MouseIsOpen_nid_no_patch();
+ }
+ 
+ void MouseInput::UpdateCapture(bool allowed) {
 diff --git a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
-index 63901ae..6810250 100644
+index 63901ae..6b9222d 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
 @@ -13,6 +13,7 @@
@@ -638,8 +1076,35 @@ index 63901ae..6810250 100644
      if (!hostFocusSynced && window.Handle() != nullptr) {
          hostFocusSynced = true;
          HostVolume volume;
+@@ -649,7 +652,9 @@ void PadInput::Update(const DisplayWindow& window) {
+     const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
+     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
+     const bool captureChanged = std::exchange(padCaptured, captured) != captured;
+-    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged) {
++    const bool menuInput = GameUi::InSettings() || GameUi::MenuButtons();
++    const bool menuChanged = std::exchange(nativeMenuInput, menuInput) != menuInput;
++    if (menuInput || menuChanged || slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged) {
+         publish(window.FrameNumber(), 0);
+     }
+     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
+@@ -690,7 +695,14 @@ void PadInput::publish(std::uint64_t frame, int slot) {
+     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+     if (slot == 0) {
+         const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
+-        const auto state = handOff(0, composed);
++        auto state = handOff(0, composed);
++        if (!state.intercepted && GameUi::InSettings()) {
++            state.buttons = 0;
++            state.sticks.fill(128);
++            state.analogButtonsL2 = state.analogButtonsR2 = 0;
++        } else if (!state.intercepted) {
++            state.buttons |= GameUi::MenuButtons();
++        }
+         PadPublishInput_nid_postfix(state);
+         if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
+     } else {
 diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
-index bf9c8e5..7bc2794 100644
+index bf9c8e5..6b5092c 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
 @@ -1,6 +1,7 @@
@@ -679,15 +1144,17 @@ index bf9c8e5..7bc2794 100644
      }
      return true;
  }
-@@ -135,6 +140,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -135,7 +140,9 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
      guest<PollFunction>(PollInput)(platform, deltaSeconds);
      auto& s = state();
      if (!s.installed.load(std::memory_order_acquire)) return;
 +    if (!s.usePointer) { viewportWantsPointer(); return; }
      updatePointerMode();
++    GameUi::TickMenu();
      std::array<MouseEvent, 64> events;
      std::size_t count = 0;
-@@ -167,6 +173,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+     {
+@@ -167,6 +174,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
              release(slate);
              continue;
          }
@@ -701,7 +1168,7 @@ index bf9c8e5..7bc2794 100644
          if (s.cursorX != event.x || s.cursorY != event.y || event.type == EventType::Move) {
              s.cursorX = event.x;
              s.cursorY = event.y;
-@@ -194,7 +207,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+@@ -194,7 +208,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
  
  inline bool APS5_VABI attached(const void* platform) {
      auto& s = state();
@@ -710,7 +1177,7 @@ index bf9c8e5..7bc2794 100644
             guest<AttachedFunction>(MouseAttached)(platform);
  }
  
-@@ -213,8 +226,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
+@@ -213,8 +227,10 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
  inline bool Initialize() {
      static const bool installed = [] {
          const char* option = std::getenv("SAROS_MENU_CURSOR");
@@ -722,7 +1189,7 @@ index bf9c8e5..7bc2794 100644
          s.base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
          if (s.base == 0) return false;
          std::array hooks{
-@@ -255,7 +270,7 @@ inline bool Initialize() {
+@@ -255,7 +271,7 @@ inline bool Initialize() {
  }
  
  inline bool Active() {
@@ -731,7 +1198,7 @@ index bf9c8e5..7bc2794 100644
  }
  
  inline bool PointerMode() {
-@@ -266,53 +281,43 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
+@@ -266,53 +282,44 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
      if (Active()) state().extent.store((std::uint64_t{width} << 32) | height, std::memory_order_relaxed);
  }
  
@@ -739,6 +1206,7 @@ index bf9c8e5..7bc2794 100644
 -    if (!PointerMode() || window == nullptr) return false;
 +// Windows delivers client coordinates on the window thread. Queue them for Slate's game-thread poll.
 +inline bool HandleWindowMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
++    if (GameUi::MenuMessage(message, wp, lp)) return true;
 +    if (!PointerMode()) return false;
      auto& s = state();
      MouseEvent input{};
@@ -811,7 +1279,7 @@ index bf9c8e5..7bc2794 100644
          if (width == 0 || height == 0 || windowWidth <= 0 || windowHeight <= 0) return true;
          const auto scale = std::min(double(windowWidth) / width, double(windowHeight) / height);
          const auto presentedWidth = static_cast<int>(width * scale);
-@@ -338,7 +343,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+@@ -338,7 +345,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
          s.pending = 1;
          s.events[0] = {EventType::Release, 0, 0};
      }

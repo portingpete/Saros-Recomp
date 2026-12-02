@@ -536,7 +536,7 @@ def run_game(args, source, game, workspace, in_place):
     groups = dict(build_performance_profile.REDUCED_GROUPS) if profile == "reduced-detail" else {}
     groups.update(pc_settings.applied(chosen, "group"))
     environment.update(pc_settings.applied(chosen, "env"))
-    environment.update(ANYPS5_INPUT_WATCH="1", SAROS_NATIVE_UI="1", SAROS_SETTINGS_EVENT=f"SarosSettingsPanel-{os.getpid()}")
+    environment.update(ANYPS5_INPUT_WATCH="1", SAROS_NATIVE_UI="1")
     environment.setdefault("SAROS_DISPLAY_HZ", "0")
     rate = pc_settings.high_vblank(chosen["display", "frame_limit"], size)
     if rate:
@@ -555,8 +555,10 @@ def run_game(args, source, game, workspace, in_place):
         folder.mkdir(parents=True, exist_ok=True)
         environment[variable] = str(folder)
     from drop_in import ingame_menu
+    name, channel = ingame_menu.create_channel()
+    environment["SAROS_NATIVE_MENU"] = name
     closed = threading.Event()
-    watcher = threading.Thread(target=ingame_menu.watch, args=(KIT, play, closed, size), daemon=True)
+    watcher = threading.Thread(target=ingame_menu.watch, args=(KIT, play, closed, size, channel), daemon=True)
     watcher.start()
     try:
         with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
@@ -564,6 +566,8 @@ def run_game(args, source, game, workspace, in_place):
                             group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size)
     finally:
         closed.set()
+        watcher.join()
+        channel.close()
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0

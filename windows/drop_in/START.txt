@@ -18,8 +18,9 @@ The helper's source and releases are at github.com/purelogiccode/SimpleXisoDrive
 Use an NTFS workspace and enable Windows Developer Mode for cross-drive links.
 Keep the archive at the same path between launches.
 
-Click PC Settings in the pause menu or press F2. Click Resume to return to play. Use Controls to rebind keys
-and mouse buttons. Keyboard prompts follow the first binding at the next launch.
+Click PC Settings in the pause menu or press F2. Choose a page, click a setting,
+then click its value to save. Back returns to the previous page. Key bindings
+lets you change keys and mouse buttons. Keyboard prompts follow the first binding at the next launch.
 Choose Controller in the launcher to use the original prompts and both sticks.
 Pause > Settings > Audio has master, music, sound effects and dialogue volume.
 Exit to Desktop is at the bottom of the pause menu.
