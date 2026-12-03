@@ -558,6 +558,13 @@ def run_game(args, source, game, workspace, in_place):
         folder = workspace / "state" / relative
         folder.mkdir(parents=True, exist_ok=True)
         environment[variable] = str(folder)
+    # The NVIDIA driver ignores the LOCALAPPDATA above: its Vulkan shader cache stays in the real
+    # %LOCALAPPDATA%\NVIDIA\GLCache, one folder for every Saros.exe, which stops growing near 1 GiB.
+    # Once full, every pipeline is compiled again each session and new ones freeze the game.
+    if "__GL_SHADER_DISK_CACHE_PATH" not in os.environ:
+        driver_cache = workspace / "state" / "Local" / "NVIDIA"
+        driver_cache.mkdir(parents=True, exist_ok=True)
+        environment["__GL_SHADER_DISK_CACHE_PATH"] = str(driver_cache)
     from drop_in import ingame_menu
     name, channel = ingame_menu.create_channel()
     environment["SAROS_NATIVE_MENU"] = name
