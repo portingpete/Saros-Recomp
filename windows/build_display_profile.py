@@ -27,10 +27,11 @@ DISPLAY = ["r.SetRes=2560x1440f", "rhi.EnableConsole120Fps=1", "r.FidelityFX.FI.
 PAK_SHA256 = "c09fed1d7b8634e2f5fe7495a2230ea456e32792a472656c93bea3ff5a1957b0"
 
 
-def configure(name, data, low=False):
-    if hashlib.sha256(data).hexdigest() != INPUT[name]:
+def configure(name, data, low=False, *, allow_variant=False):
+    is_reference = hashlib.sha256(data).hexdigest() == INPUT[name]
+    if not is_reference and not allow_variant:
         raise ValueError(f"Unrecognized local {name}")
-    lines = data.decode("utf-8").splitlines()
+    lines = data.decode("utf-8" if is_reference else "utf-8-sig").splitlines()
     display = DISPLAY.copy()
     if low:
         display[0] = "r.SetRes=1280x720f"
@@ -40,49 +41,71 @@ def configure(name, data, low=False):
         lines.extend(["", "[SystemSettings]", display[0], display[1], display[3], display[2]])
     else:
         keys = {"+cvars=" + setting.split("=")[0].lower() for setting in DISPLAY}
+        matched_profiles = 0
         for profile in ("PS5", "PS5_Trinity", "PS5_Trinity_Turbo"):
-            start = lines.index(f"[{profile} DeviceProfile]") + 1
+            header = f"[{profile} DeviceProfile]"
+            if header not in lines:
+                if is_reference or profile == "PS5":
+                    raise ValueError(f"Missing {header} in {name}")
+                continue
+            start = lines.index(header) + 1
             end = next((i for i in range(start, len(lines)) if not lines[i] or lines[i].startswith("[")), len(lines))
             keep = [line for line in lines[start:end] if line.lower().rsplit("=", 1)[0] not in keys]
             lines[start:end] = keep + ["+CVars=" + setting for setting in display]
+            matched_profiles += 1
+        if not matched_profiles:
+            raise ValueError(f"No PS5 device profiles found in {name}")
         lines.append("")
     output = ("\r\n".join(lines) + "\r\n").encode("utf-8-sig")
-    if hashlib.sha256(output).hexdigest() != (LOW_OUTPUT if low else OUTPUT)[name]:
+    if is_reference and hashlib.sha256(output).hexdigest() != (LOW_OUTPUT if low else OUTPUT)[name]:
         raise ValueError(f"Generated {name} differs from the measured profile")
     return output
 
 
-def verify_archive(repak, pak, low=False):
+def verify_archive(repak, pak, low=False, *, allow_variant=False):
     info = subprocess.check_output([repak, "info", pak], text=True).splitlines()
     required = {"mount point: ../../../", "version: V11", "encrypted index: false",
                 "compression: None", "path hash seed: Some(00000000)", "2 file entries"}
     if not required.issubset(info):
         raise ValueError("The display pak has unexpected settings")
+    if allow_variant:
+        listing = subprocess.check_output([repak, "list", pak], text=True).splitlines()
+        expected_names = {f"{CONFIG}{name}" for name in INPUT}
+        if set(listing) != expected_names:
+            raise ValueError("The display pak has unexpected entries")
+        for name in INPUT:
+            if b"r.SetRes=" not in subprocess.check_output([repak, "get", pak, CONFIG + name]):
+                raise ValueError(f"The display pak entry {name} is missing display settings")
+        return
     entries = subprocess.check_output([repak, "hash-list", pak], text=True).splitlines()
     expected = {f"{digest} {CONFIG}{name}" for name, digest in (LOW_OUTPUT if low else OUTPUT).items()}
     if len(entries) != len(expected) or set(entries) != expected:
         raise ValueError("The display pak has unexpected entries")
 
 
-def build(repak, source, dest, *, allow_equivalent=False, low=False):
+def build(repak, source, dest, *, allow_equivalent=False, low=False, allow_variant=False):
     if dest.exists():
         if not low and hashlib.sha256(dest.read_bytes()).hexdigest() == PAK_SHA256:
             return
-        if allow_equivalent or low:
-            verify_archive(repak, dest, low)
+        if allow_equivalent or low or allow_variant:
+            verify_archive(repak, dest, low, allow_variant=allow_variant)
             return
         raise FileExistsError(f"Another file occupies {dest}")
     with tempfile.TemporaryDirectory(dir=dest.parent) as temporary:
         work = Path(temporary)
         config = work / "source" / CONFIG
         config.mkdir(parents=True)
+        all_reference = True
         for name in INPUT:
             data = subprocess.check_output([repak, "get", source, CONFIG + name])
-            (config / name).write_bytes(configure(name, data, low))
+            all_reference = all_reference and (hashlib.sha256(data).hexdigest() == INPUT[name])
+            (config / name).write_bytes(configure(name, data, low, allow_variant=allow_variant))
         pak = work / "profile.pak"
         subprocess.run([repak, "pack", "--version", "V11", "--mount-point", "../../../", "--path-hash-seed",
                         "0", work / "source", pak], check=True)
-        if low or hashlib.sha256(pak.read_bytes()).hexdigest() != PAK_SHA256:
+        if not all_reference:
+            verify_archive(repak, pak, low, allow_variant=True)
+        elif low or hashlib.sha256(pak.read_bytes()).hexdigest() != PAK_SHA256:
             if allow_equivalent or low:
                 verify_archive(repak, pak, low)
             else:

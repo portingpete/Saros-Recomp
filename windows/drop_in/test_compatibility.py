@@ -447,6 +447,306 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                     guest.main()
             self.assertFalse(destination.exists())
 
+    def _minimal_pe64(self, *, is_dll=False, size_words=None):
+        image = bytearray(0x200)
+        image[0:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, 0x80)
+        image[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", image, 0x84, 0x8664)  # AMD64
+        struct.pack_into("<H", image, 0x96, 0x2022 if is_dll else 0x0022)
+        if size_words:
+            (w_off, h_off), prefix, (w, h) = size_words
+            image[w_off - len(prefix):w_off] = prefix
+            struct.pack_into("<I", image, w_off, w)
+            image[h_off - len(prefix):h_off] = prefix
+            struct.pack_into("<I", image, h_off, h)
+        return bytes(image)
+
+    def test_variant_elf_and_relinker_outputs_succeed_with_allow_variant(self):
+        # Variant ELF with 12 program headers and display initializers at different VAs (#4, #7, #9, #10, #12, #19).
+        data = bytearray(4096)
+        data[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<Q", data, 32, 64)
+        struct.pack_into("<HH", data, 54, 56, 12)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 2048, 0x2500000, 0, 128, 128, 1)
+        prefix = bytes.fromhex("41c707")
+        struct.pack_into("<3sI", data, 2060, prefix, 3840)
+        struct.pack_into("<3sI", data, 2093, prefix, 2160)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("prx", "sce_module"):
+                (root / name).mkdir()
+            elf, relinker, destination = root / "variant.elf", root / "relinker", root / "play"
+            manifest_out = root / "relink-manifest.json"
+            elf.write_bytes(data)
+            relinker.touch()
+
+            pe_exe = self._minimal_pe64(size_words=((0x120, 0x141), prefix, (2560, 1440)))
+            pe_dll = self._minimal_pe64(is_dll=True)
+
+            def fake_relink(command, **kwargs):
+                patched_elf = Path(command[-2]).read_bytes()
+                self.assertEqual(struct.unpack_from("<I", patched_elf, 2063)[0], 2560)
+                self.assertEqual(struct.unpack_from("<I", patched_elf, 2096)[0], 1440)
+                out_exe = Path(command[-1])
+                out_exe.write_bytes(pe_exe)
+                (out_exe.parent / "prx").mkdir(exist_ok=True)
+                (out_exe.parent / "prx" / "mod.guest.prx").write_bytes(pe_dll)
+
+            args = ["recompile_guest", "--elf", str(elf), "--relinker", str(relinker),
+                    "--modules", str(root), "--output", str(destination),
+                    "--allow-variant", "--manifest-out", str(manifest_out)]
+            with patch.object(sys, "argv", args), patch.object(guest.subprocess, "run", side_effect=fake_relink):
+                guest.main()
+            self.assertTrue((destination / "Saros.exe").is_file())
+            manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertFalse(manifest["is_reference"])
+            self.assertEqual(manifest["size_words"]["offsets"], [0x120, 0x141])
+            self.assertEqual(manifest["size_words"]["base_size"], [2560, 1440])
+            # Verify variant Saros.exe can be resized and reverified via pc_display.verified_title.
+            sw = manifest["size_words"]
+            exe_path = destination / "Saros.exe"
+            self.assertTrue(pc_display.verified_title(
+                exe_path, (3440, 1440), manifest["files"]["Saros.exe"], resize=True,
+                size_words=tuple(sw["offsets"]), size_prefix=bytes.fromhex(sw["prefix"]),
+                base_size=tuple(sw["base_size"])))
+            self.assertTrue(pc_display.verified_title(
+                exe_path, (3440, 1440), manifest["files"]["Saros.exe"],
+                size_words=tuple(sw["offsets"]), size_prefix=bytes.fromhex(sw["prefix"]),
+                base_size=tuple(sw["base_size"])))
+
+    def test_variant_relinker_rejects_corrupt_non_pe_output(self):
+        data = bytearray(4096)
+        data[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<Q", data, 32, 64)
+        struct.pack_into("<HH", data, 54, 56, 4)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("prx", "sce_module"):
+                (root / name).mkdir()
+            elf, relinker, destination = root / "variant.elf", root / "relinker", root / "play"
+            elf.write_bytes(data)
+            relinker.touch()
+            def bad_relink(command, **kwargs):
+                Path(command[-1]).write_bytes(b"not a pe")
+            args = ["recompile_guest", "--elf", str(elf), "--relinker", str(relinker),
+                    "--modules", str(root), "--output", str(destination), "--allow-variant"]
+            with patch.object(sys, "argv", args), patch.object(guest.subprocess, "run", side_effect=bad_relink):
+                with self.assertRaisesRegex(ValueError, "valid x86-64 Saros.exe"):
+                    guest.main()
+            self.assertFalse(destination.exists())
+
+    def test_variant_display_and_performance_profile_configs(self):
+        import build_display_profile
+        from experiments.interpolation import build_performance_profile
+
+        sample_profiles = (
+            "[DeviceProfiles]\r\n+DeviceProfileNameAndTypes=PS5,PS5\r\n\r\n"
+            "[PS5 DeviceProfile]\r\n+CVars=r.SetRes=3840x2160f\r\n+CVars=r.Example=1\r\n"
+        ).encode("utf-8")
+        sample_engine = b"[Engine.GameEngine]\r\nFoo=Bar\r\n"
+        with self.assertRaisesRegex(ValueError, "Unrecognized local"):
+            build_display_profile.configure(build_display_profile.PROFILES, sample_profiles)
+        patched_profiles = build_display_profile.configure(
+            build_display_profile.PROFILES, sample_profiles, allow_variant=True)
+        self.assertIn(b"+CVars=r.SetRes=2560x1440f", patched_profiles)
+        self.assertIn(b"+CVars=r.Example=1", patched_profiles)
+        patched_engine = build_display_profile.configure(
+            build_display_profile.ENGINE, sample_engine, allow_variant=True)
+        self.assertIn(b"[SystemSettings]", patched_engine)
+        self.assertIn(b"r.SetRes=2560x1440f", patched_engine)
+
+        with self.assertRaisesRegex(ValueError, "Expected the display profile"):
+            build_performance_profile.configure(patched_profiles, "selectable")
+        perf = build_performance_profile.native_profile(
+            build_performance_profile.configure(patched_profiles, "selectable", allow_variant=True),
+            reduced=False)
+        self.assertIn(b"[SarosNativeFXAA DeviceProfile]", perf)
+        self.assertIn(b"+CVars=r.Nanite.MaxPixelsPerEdge=4", perf)
+
+    def test_cutscenes_do_not_seek_intros_and_language_setting_maps_env(self):
+        env_30 = json.loads((play.WINDOWS / "30fps-environment.json").read_text(encoding="utf-8"))
+        self.assertNotIn("APS5_SAROS_SEEK_INTROS", env_30)
+        self.assertEqual(env_30.get("APS5_AVPLAYER_EOS_REWIND"), "1")
+
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = Path(folder)
+            values = pc_settings.load(cfg)
+            self.assertEqual(values["display", "language"], "default")
+            self.assertNotIn("ANYPS5_LANGUAGE", pc_settings.applied(values, "env"))
+            values["display", "language"] = "2"
+            pc_settings.save(cfg, values)
+            reloaded = pc_settings.load(cfg)
+            self.assertEqual(reloaded["display", "language"], "2")
+            self.assertEqual(pc_settings.applied(reloaded, "env")["ANYPS5_LANGUAGE"], "2")
+
+    def test_supported_versions_and_recomplauncher_manifest_consistency(self):
+        self.assertIn("01.000.000", play.SUPPORTED_VERSIONS)
+        self.assertIn("01.005.002", play.SUPPORTED_VERSIONS)
+        manifest_path = play.WINDOWS.parent / "recomplauncher.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["format"], 1)
+        self.assertEqual(manifest["repo"], "portingpete/Saros-Recomp")
+        self.assertEqual(manifest["inputs"][0]["id"], "game")
+        self.assertEqual(manifest["inputs"][0]["check"]["ids"], ["PPSA07631"])
+        self.assertIn("--recomp-launcher", manifest["prepare"]["args"])
+        self.assertIn("--prepare-only", manifest["prepare"]["args"])
+        self.assertIn("--game={input:game}", manifest["prepare"]["args"])
+        self.assertIn("{data}/play/_sd", manifest["saves"])
+        # Verify every setting value in recomplauncher.json is accepted by pc_settings or play.
+        options = {(o.section, o.key): o for o in pc_settings.OPTIONS}
+        for setting in manifest["settings"]:
+            target = setting.get("in", "main")
+            for choice in setting["choices"]:
+                for full_key, val in choice["set"].items():
+                    section, key = full_key.split("/", 1)
+                    if target == "settings":
+                        self.assertIn((section, key), options, f"Unknown setting {full_key}")
+                        self.assertIn(val, options[section, key].choices, f"Unknown value {val} for {full_key}")
+
+    def test_recomplauncher_wrong_input_and_already_built_protocol(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            workspace = root / "recompdata"
+            workspace.mkdir()
+            (workspace / "display.ini").write_text("[display]\nmode = windowed\n", encoding="utf-8")
+            bad_game = root / "wrong_game"
+            (bad_game / "sce_sys").mkdir(parents=True)
+            (bad_game / "eboot.bin").write_bytes(b"fake")
+            (bad_game / "sce_sys" / "param.json").write_text(
+                json.dumps({"titleId": "PPSA99999", "contentVersion": "01.000.000"}), encoding="utf-8")
+            env = dict(os.environ, RECOMPLAUNCHER="1", RECOMPLAUNCHER_DATA=str(workspace))
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(play.HERE / "play.py"),
+                 "--prepare-only", "--recomp-launcher", f"--game={bad_game}", "--workspace", str(workspace)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("wrong-input game ", proc.stdout)
+            self.assertIn("PPSA99999", proc.stdout)
+
+    def test_01005002_launch_gates_01000_hooks_and_recomplauncher_already_built(self):
+        import io
+        import types
+        import run_milestone
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            game = root / "PPSA07631_01005002"
+            for directory in play.DIRECTORIES:
+                (game / directory).mkdir(parents=True)
+            (game / "eboot.bin").write_bytes(b"\x7fELF" + b"\0" * 60)
+            (game / "sce_sys" / "param.json").write_text(
+                json.dumps({"titleId": "PPSA07631", "contentVersion": "01.005.002"}), encoding="utf-8")
+            paks_dir = game / play.PAKS
+            paks_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("global.utoc", "pakchunk0-ps5.pak", "pakchunk0-ps5.ucas"):
+                (paks_dir / name).write_bytes(b"pakdata")
+
+            kit = root / "kit"
+            (kit / "runtime" / "libs").mkdir(parents=True)
+            (kit / "runtime" / "performance").mkdir(parents=True)
+            runtime_files = {
+                "kyty_gpu.prx": "a" * 64, "libSceAgcDriver.prx": "b" * 64,
+                "libSceVideoOut.prx": "c" * 64, "libkernel.prx": "d" * 64, "libc.prx": "e" * 64,
+            }
+            manifest_path = kit / "runtime" / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "files": runtime_files,
+                "performance_renderer_sha256": "f" * 64,
+                "guest_framing": "late-frame-pointer",
+            }), encoding="utf-8")
+
+            workspace = root / "recompdata"
+            workspace.mkdir()
+            (workspace / "settings.ini").write_text("[display]\nlanguage = 2\n", encoding="utf-8")
+
+            def fake_prepare_guest(g, play_dir, ws, low, uf, size, **kw):
+                play_dir.mkdir(parents=True, exist_ok=True)
+                exe = play_dir / "Saros.exe"
+                exe.write_bytes(self._minimal_pe64())
+                return {
+                    "is_reference": False,
+                    "elf_sha256": "0" * 64,
+                    "files": {"Saros.exe": play.digest(exe)},
+                    "size_words": None,
+                }
+
+            def fake_build_display(repak, src, dest, **kw):
+                dest.write_bytes(b"display")
+
+            def fake_build_perf(repak, src, dest, mode, **kw):
+                dest.write_bytes(b"perf")
+
+            def fake_install_host(play_dir, host_files, opt):
+                (play_dir / "libs").mkdir(parents=True, exist_ok=True)
+                for n in host_files:
+                    (play_dir / "libs" / n).write_bytes(b"lib")
+
+            captured_launch = {}
+            def fake_launch(play_dir, profile, **kw):
+                captured_launch.update(kw)
+                captured_launch["play_dir"] = play_dir
+                return 0
+
+            args = types.SimpleNamespace(
+                game=game, game_option=None, preset="1440p120", display=None, profile="performance",
+                aim=None, in_place=False, workspace=workspace, prepare_only=True, check=False,
+                recomp_launcher=True,
+            )
+            env_patch = {"RECOMPLAUNCHER": "1", "RECOMPLAUNCHER_DATA": str(workspace),
+                         "RECOMPLAUNCHER_MODE": "bigpicture", "RECOMPLAUNCHER_PAD": "playstation"}
+            with (patch.dict(os.environ, env_patch, clear=False),
+                  patch.object(play, "KIT", kit),
+                  patch.object(play, "prepare_guest", side_effect=fake_prepare_guest) as prep_mock,
+                  patch.object(play.build_display_profile, "build", side_effect=fake_build_display),
+                  patch.object(play.build_performance_profile, "build", side_effect=fake_build_perf),
+                  patch.object(play, "install_host", side_effect=fake_install_host),
+                  patch.object(play.pc_settings, "build_pak"),
+                  patch.object(play, "launch", side_effect=fake_launch),
+                  patch.object(play.pc_display, "display_size", return_value=(2560, 1440))):
+                # First prepare-only run builds everything and prints progress 1 Ready to play.
+                buf1 = io.StringIO()
+                with patch.object(sys, "stdout", buf1):
+                    self.assertEqual(play.run(args), 0)
+                self.assertIn("progress 1 Ready to play", buf1.getvalue())
+                self.assertEqual(prep_mock.call_count, 1)
+                self.assertFalse((workspace / "play" / "assets" / "pipelines" / "PPSA07631_01.000.000.kpm").exists())
+
+                # Second prepare-only run is already up to date -> prints progress 1 Already built without relinking.
+                buf2 = io.StringIO()
+                with patch.object(sys, "stdout", buf2):
+                    self.assertEqual(play.run(args), 0)
+                self.assertIn("progress 1 Already built", buf2.getvalue())
+                self.assertEqual(prep_mock.call_count, 1)
+
+                # Launch run verifies 01.005.002 hook gating + Big Picture borderless + pad controller + language=2 + {data}/cache!
+                args.prepare_only = False
+                self.assertEqual(play.run(args), 0)
+                self.assertEqual(captured_launch["display_mode"], "borderless")
+                self.assertTrue(captured_launch["disable_native_1440p"])
+                env_out = captured_launch["env_overrides"]
+                self.assertEqual(env_out["ANYPS5_LANGUAGE"], "2")
+                self.assertEqual(env_out["ANYPS5_MOUSE_PAD"], "0")  # RECOMPLAUNCHER_PAD=playstation default
+                self.assertNotIn("SAROS_NATIVE_UI", env_out)
+                self.assertNotIn("SAROS_DIRECT_MOUSE", env_out)
+                self.assertNotIn("SAROS_MENU_CURSOR", env_out)
+                self.assertIn(str(workspace / "cache"), env_out["ANYPS5_SHADER_CACHE_DIR"])
+                self.assertIn(str(workspace / "cache"), env_out["__GL_SHADER_DISK_CACHE_PATH"])
+                self.assertEqual(env_out["__GL_SHADER_DISK_CACHE_SIZE"], "4294967296")
+
+            # Verify run_milestone preserves user-provided ANYPS5_LANGUAGE from os.environ when not overridden.
+            seen_env = {}
+            def fake_run_sub(cmd, cwd=None, env=None, **kw):
+                seen_env.update(env)
+                return types.SimpleNamespace(returncode=0)
+            with (patch.dict(os.environ, {"ANYPS5_LANGUAGE": "4", "ANYPS5_OTHER": "ignored"}, clear=False),
+                  patch.object(run_milestone.subprocess, "run", side_effect=fake_run_sub)):
+                run_milestone.launch(workspace / "play", "native-fxaa", display_mode="borderless")
+            self.assertEqual(seen_env.get("ANYPS5_LANGUAGE"), "4")
+            self.assertNotIn("ANYPS5_OTHER", seen_env)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ from run_milestone import launch
 
 TITLE = "PPSA07631"
 VERSION = "01.000.000"
+SUPPORTED_VERSIONS = ("01.000.000", "01.005.002")
 PAKS = Path("guest/content/paks")
 DISPLAY = PAKS / "pakchunk0-ps5_3_P.pak"
 PROFILE = PAKS / "pakchunk0-ps5_5_P.pak"
@@ -40,6 +41,39 @@ PROJECT = Path("guest/Guest.uproject")
 COMMAND_LINE = Path("uecommandline.txt")
 ROOT_FILES = ("eboot.bin", "contentids.json", "package.manifest", PROJECT, COMMAND_LINE)
 LINKABLE_CONTENT = {".pak", ".ucas", ".utoc", ".sig", ".mp4"}
+WORKSPACE_ALLOWED_INITIAL = {".saros-launch.lock", "display.ini", "settings.ini", "cache", "last-game.log"}
+
+
+class WrongInputError(ValueError):
+    """Raised when the selected game folder or archive is missing required files or unsupported."""
+
+
+def is_recomp_launcher(args=None):
+    return bool(getattr(args, "recomp_launcher", False)) or os.environ.get("RECOMPLAUNCHER") == "1"
+
+
+def emit_progress(recomp_launcher, fraction, message):
+    if recomp_launcher:
+        value = "1" if fraction >= 1 else f"{max(0.0, float(fraction)):.2f}".rstrip("0").rstrip(".")
+        print(f"progress {value} {message}", flush=True)
+    else:
+        print(message, flush=True)
+
+
+def config_directory(workspace, recomp_launcher):
+    env_data = os.environ.get("RECOMPLAUNCHER_DATA", "").strip()
+    if env_data:
+        return Path(env_data).resolve()
+    if recomp_launcher and workspace is not None:
+        return Path(workspace).resolve()
+    return KIT
+
+
+def cleanup_stale_temps(workspace):
+    for prefix in ("convert-", "space-", "saros-build-"):
+        for entry in workspace.glob(prefix + "*"):
+            if entry.is_dir() and not entry.is_symlink() and not os.path.isjunction(entry):
+                shutil.rmtree(entry, ignore_errors=True)
 
 def digest(path):
     with path.open("rb") as src:
@@ -100,7 +134,7 @@ def discover(selected, *, prompt=True):
         folder = selected.parent if selected.is_file() and selected.name.lower() == "eboot.bin" else selected
         located = find(folder)
         if not located:
-            raise ValueError("Select the game folder, eboot.bin, or a .zar archive.")
+            raise WrongInputError("Select the game folder, eboot.bin, or a .zar archive.")
         return located
     inbox = KIT / "Game Files"
     options = [inbox, KIT]
@@ -148,7 +182,7 @@ def assets(game):
     for name in DIRECTORIES:
         base = game / name
         if not base.is_dir() or base.is_symlink() or os.path.isjunction(base):
-            raise ValueError(f"The game folder is missing {name}.")
+            raise WrongInputError(f"The game folder is missing {name}.")
         def fail(error):
             raise error
         for folder, children, filenames in os.walk(base, followlinks=False, onerror=fail):
@@ -319,7 +353,7 @@ def stage_assets(game, app, in_place, low, size=None):
             if temp.exists():
                 update_entry(temp)
 
-def prepare_guest(game, play, workspace, low, updated_framing, size):
+def prepare_guest(game, play, workspace, low, updated_framing, size, *, allow_variant=True, recomp_launcher=False):
     def decode(source, dest):
         with source.open("rb") as f:
             plain = f.read(4) == b"\x7fELF"
@@ -329,6 +363,7 @@ def prepare_guest(game, play, workspace, low, updated_framing, size):
             subprocess.run([sys.executable, "-I", "-B", TOOLS / "unwrap_self.py", source, dest], check=True)
     with tempfile.TemporaryDirectory(dir=workspace, prefix="convert-") as tmp:
         work = Path(tmp)
+        emit_progress(recomp_launcher, 0.15, "Decoding PS5 executable and modules.")
         elf = work / "Saros.elf"
         decode(game / "eboot.bin", elf)
         for name in ("prx", "sce_module"):
@@ -336,21 +371,38 @@ def prepare_guest(game, play, workspace, low, updated_framing, size):
             for source in sorted((game / name).glob("*.prx")):
                 decode(source, work / name / source.name)
         images = work / "images"
+        manifest_out = work / "relink-manifest.json"
+        emit_progress(recomp_launcher, 0.40, "Recompiling game binaries for Windows.")
         subprocess.run([sys.executable, "-I", "-B", WINDOWS / "recompile_guest.py",
                         "--relinker", TOOLS / "relinker.exe", "--elf", elf, "--modules", work,
-                        "--output", images, *(["--720p"] if low else []),
-                        *(["--updated-framing"] if updated_framing else [])], check=True)
-        if size not in ((1280, 720), pc_display.DEFAULT_SIZE):
-            canonical = guest_manifest(False, updated_framing)["Saros.exe"]
-            if not pc_display.verified_title(images / "Saros.exe", size, canonical, resize=True):
-                raise ValueError("Could not verify the display initializers in the relinked title")
+                        "--output", images, "--manifest-out", manifest_out,
+                        *(["--720p"] if low else []),
+                        *(["--updated-framing"] if updated_framing else []),
+                        *(["--allow-variant"] if allow_variant else [])], check=True)
+        relink_info = read_json(manifest_out)
+        is_reference = bool(relink_info.get("is_reference"))
+        size_words = relink_info.get("size_words")
+        if not low:
+            if is_reference:
+                canonical = guest_manifest(False, updated_framing)["Saros.exe"]
+                if not pc_display.verified_title(images / "Saros.exe", size, canonical,
+                                                 resize=(size != pc_display.DEFAULT_SIZE), patch_gpumsg=True):
+                    raise ValueError("Could not verify the display initializers in the relinked title")
+            elif size != pc_display.DEFAULT_SIZE and size_words:
+                canonical = relink_info["files"]["Saros.exe"]
+                if not pc_display.verified_title(images / "Saros.exe", size, canonical, resize=True,
+                                                 patch_gpumsg=False, size_words=tuple(size_words["offsets"]),
+                                                 size_prefix=bytes.fromhex(size_words["prefix"]),
+                                                 base_size=tuple(size_words["base_size"])):
+                    raise ValueError("Could not verify the display initializers in the relinked variant title")
         if not play.exists():
             images.rename(play)
         else:
-            for name in read_json(WINDOWS / "guest-files.json"):
+            for name in relink_info["files"]:
                 dst = play / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(images / name, dst)
+        return relink_info
 
 def install_host(play, expected, performance_renderer=False):
     dst = play / "libs"
@@ -375,17 +427,23 @@ def install_host(play, expected, performance_renderer=False):
             staging.unlink(missing_ok=True)
 
 def run(args):
-    source = discover(args.game_option or args.game)
+    recomp_launcher = is_recomp_launcher(args)
+    source = discover(args.game_option or args.game, prompt=not recomp_launcher)
     if not source:
+        if recomp_launcher:
+            raise WrongInputError("Select your Saros (PPSA07631) game folder.")
         return 0
     archive = source.is_file()
-    workspace = (args.workspace or KIT / "Saros Windows").resolve()
+    env_data = os.environ.get("RECOMPLAUNCHER_DATA", "").strip()
+    default_workspace = Path(env_data) if env_data else (KIT / "Saros Windows")
+    workspace = (args.workspace or default_workspace).resolve()
     if source.is_relative_to(workspace) or any(workspace.is_relative_to(source / name) for name in DIRECTORIES):
         raise ValueError("Keep the prepared installation separate from the original game content.")
     owner = workspace / "source.json"
     with exclusive(workspace):
+        cleanup_stale_temps(workspace)
         if not owner.is_file():
-            if any(p.name != ".saros-launch.lock" for p in workspace.iterdir()):
+            if any(p.name not in WORKSPACE_ALLOWED_INITIAL for p in workspace.iterdir()):
                 raise ValueError(f"The installation folder already contains unrelated files: {workspace}")
             write_json(owner, {})  # The workspace can be retried after an interrupted first mount.
         view = mounted_archive(source, workspace, TOOLS) if archive else contextlib.nullcontext(source)
@@ -430,13 +488,35 @@ def resolve_profile(requested, low, runtime):
     return requested
 
 
+def _verify_prepared_title(play, size, canonical_sha, size_words):
+    if size_words:
+        return pc_display.verified_title(
+            play / "Saros.exe", size, canonical_sha,
+            size_words=tuple(size_words["offsets"]),
+            size_prefix=bytes.fromhex(size_words["prefix"]),
+            base_size=tuple(size_words["base_size"]),
+        )
+    return pc_display.verified_title(play / "Saros.exe", size, canonical_sha, size_words=None)
+
+
 def run_game(args, source, game, workspace, in_place):
-    param = read_json(game / "sce_sys/param.json")
-    if (param.get("titleId"), param.get("contentVersion")) != (TITLE, VERSION):
-        raise ValueError(f"This kit supports Saros {TITLE}, version {VERSION}.")
+    recomp_launcher = is_recomp_launcher(args)
+    emit_progress(recomp_launcher, 0.05, "Checking game files.")
+    try:
+        param = read_json(game / "sce_sys/param.json")
+    except (OSError, ValueError) as error:
+        raise WrongInputError(f"Could not read sce_sys/param.json: {error}") from error
+    title_id = param.get("titleId")
+    content_version = param.get("contentVersion")
+    if title_id != TITLE or content_version not in SUPPORTED_VERSIONS:
+        supported = ", ".join(SUPPORTED_VERSIONS)
+        raise WrongInputError(
+            f"Found {title_id or 'unknown title'} version {content_version or 'unknown'}. "
+            f"This kit supports Saros {TITLE} versions {supported}."
+        )
     for rel in (PAKS / "global.utoc", PAKS / "pakchunk0-ps5.pak", PAKS / "pakchunk0-ps5.ucas"):
         if not (game / rel).is_file():
-            raise ValueError(f"The game is missing {rel}.")
+            raise WrongInputError(f"The game is missing {rel}.")
     manifest = KIT / "runtime/manifest.json"
     if not manifest.is_file():
         raise ValueError("The Windows runtime is missing. Extract the complete portable release ZIP.")
@@ -444,14 +524,17 @@ def run_game(args, source, game, workspace, in_place):
     required = {"kyty_gpu.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx", "libkernel.prx", "libc.prx"}
     if not required.issubset(runtime["files"]):
         raise ValueError("The Windows runtime manifest is incomplete.")
-    config = configparser.ConfigParser()
-    config.read(KIT / "display.ini", encoding="utf-8-sig")
+    cfg_dir = config_directory(workspace, recomp_launcher)
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(cfg_dir / "display.ini", encoding="utf-8-sig")
+    default_mode = "borderless" if os.environ.get("RECOMPLAUNCHER_MODE") == "bigpicture" else "windowed"
+    default_aim = "controller" if os.environ.get("RECOMPLAUNCHER_PAD") in ("xbox", "playstation") else "mouse"
     preset = args.preset or config.get("display", "preset", fallback="1440p120")
-    mode = args.display or config.get("display", "mode", fallback="windowed")
-    aim = args.aim or config.get("input", "aim", fallback="mouse")
+    mode = args.display or config.get("display", "mode", fallback=default_mode)
+    aim = args.aim or config.get("input", "aim", fallback=default_aim)
     if preset not in (*pc_display.PRESETS, "desktop") or mode not in ("windowed", "borderless", "exclusive") or aim not in ("mouse", "controller"):
         raise ValueError("Unrecognized resolution, display mode or input choice in display.ini.")
-    chosen = pc_settings.load(KIT)
+    chosen = pc_settings.load(cfg_dir)
     size = pc_display.display_size(preset, mode)
     if mode == "exclusive":
         refresh = chosen["display", "refresh_rate"]
@@ -467,49 +550,105 @@ def run_game(args, source, game, workspace, in_place):
     if optimized:
         host_files["kyty_gpu.prx"] = runtime["performance_renderer_sha256"]
     updated_framing = runtime.get("guest_framing") == "late-frame-pointer"
-    expected = guest_manifest(low, updated_framing)
+    reference_expected = guest_manifest(low, updated_framing)
     in_place = record_source(source, game, workspace, in_place, args.check)
     stamp = workspace / "prepared.json"
     play = workspace / "play"
     receipt = read_json(stamp) if stamp.exists() else {}
     build = digest(manifest)
-    files = [play / name for name in expected]
+    is_01000 = content_version == VERSION
+    recorded_files = receipt.get("guest_files") or reference_expected
+    recorded_size_words = receipt.get("size_words")
+    if "size_words" not in receipt and receipt.get("is_reference_01000", True):
+        recorded_size_words = {
+            "offsets": list(pc_display.SIZE_WORDS),
+            "prefix": pc_display.SIZE_PREFIX.hex(),
+            "base_size": list((1280, 720) if low else pc_display.DEFAULT_SIZE),
+        }
+    recorded_canonical = receipt.get("canonical_title_sha256") or guest_manifest(low, updated_framing)["Saros.exe"]
+    files = [play / name for name in recorded_files]
     regenerate = not all(f.is_file() for f in files) or receipt.get("guest_manifest") != digest(WINDOWS / "guest-files.json")
+    regenerate = regenerate or receipt.get("content_version", VERSION) != content_version
     regenerate = regenerate or receipt.get("preset", "1440p120") != preset
     regenerate = regenerate or tuple(receipt.get("size", (1280, 720) if low else pc_display.DEFAULT_SIZE)) != size
     regenerate = regenerate or receipt.get("guest_framing") != runtime.get("guest_framing")
     if args.check and not regenerate:
-        regenerate = any(digest(play / name) != sha for name, sha in expected.items() if name != "Saros.exe")
-        regenerate |= not pc_display.verified_title(play / "Saros.exe", size, guest_manifest(False, updated_framing)["Saros.exe"])
+        regenerate = any(digest(play / name) != sha for name, sha in recorded_files.items() if name != "Saros.exe")
+        regenerate |= not _verify_prepared_title(play, size, recorded_canonical, recorded_size_words)
     if not stamp.is_file() or args.check:
         check_content_space(game, play / "app0", workspace, in_place)
+    is_reference_01000 = is_01000 and bool(receipt.get("is_reference_01000", True))
+    guest_files = recorded_files
+    size_words = recorded_size_words
+    canonical_title_sha = recorded_canonical
     if regenerate:
         print("Preparing the Windows game files. This runs once.", flush=True)
         stamp.unlink(missing_ok=True)
-        prepare_guest(game, play, workspace, low, updated_framing, size)
-    paks = play / "app0" / PAKS
-    paks.mkdir(parents=True, exist_ok=True)
-    stage_assets(game, play / "app0", in_place, low, size)
+        relink_info = prepare_guest(game, play, workspace, low, updated_framing, size,
+                                    allow_variant=True, recomp_launcher=recomp_launcher)
+        is_reference_01000 = is_01000 and bool(relink_info.get("is_reference"))
+        guest_files = relink_info["files"]
+        size_words = relink_info.get("size_words")
+        canonical_title_sha = guest_manifest(low, updated_framing)["Saros.exe"] if is_reference_01000 else guest_files["Saros.exe"]
+    if is_reference_01000 and not low and (play / "Saros.exe").is_file():
+        with (play / "Saros.exe").open("rb") as f:
+            f.seek(pc_display.GPUMSG_CLAMP_OFFSET)
+            clamp_bytes = f.read(len(pc_display.GPUMSG_CLAMP_OLD))
+        if clamp_bytes == pc_display.GPUMSG_CLAMP_OLD:
+            canonical = guest_manifest(False, updated_framing)["Saros.exe"]
+            pc_display.verified_title(play / "Saros.exe", size, canonical, patch_gpumsg=True)
     complete = (not regenerate and receipt.get("runtime") == build and
                 receipt.get("overlay", "selectable") == overlay and
                 all((play / "libs" / name).is_file() for name in runtime["files"]) and
                 all((play / "app0" / rel).is_file() for rel in (DISPLAY, PROFILE, PAKS / "global.utoc")))
+    if args.prepare_only and not args.check and complete:
+        paks = play / "app0" / PAKS
+        paks.mkdir(parents=True, exist_ok=True)
+        stage_assets(game, play / "app0", in_place, low, size)
+        if optimized and is_01000:
+            pipeline_list = HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm")
+            write_changed(play / "assets" / "pipelines" / pipeline_list.name, pipeline_list.read_bytes())
+        controls = play / "anyps5-input.ini"
+        if not controls.exists():
+            shutil.copyfile(HERE / "controls.ini", controls)
+        pc_settings.write_input(controls, chosen)
+        pc_settings.build_pak(TOOLS / "repak.exe", game / PAKS / "pakchunk0-ps5.pak", play / "app0" / PROFILE,
+                              paks / pc_settings.PAK, chosen, controls, aim == "mouse", size)
+        if recomp_launcher:
+            print("progress 1 Already built", flush=True)
+        else:
+            print(f"Saros is ready in {play}", flush=True)
+        return 0
+    paks = play / "app0" / PAKS
+    paks.mkdir(parents=True, exist_ok=True)
+    emit_progress(recomp_launcher, 0.70, "Staging game assets.")
+    stage_assets(game, play / "app0", in_place, low, size)
     if not complete or args.check:
         stamp.unlink(missing_ok=True)
-        print(f"Preparing the {profile} gameplay profile at {preset}.", flush=True)
+        emit_progress(recomp_launcher, 0.85, f"Preparing the {profile} gameplay profile at {preset}.")
         repak = TOOLS / "repak.exe"
         with tempfile.TemporaryDirectory(dir=paks) as folder:
             display = Path(folder) / DISPLAY.name
             performance = Path(folder) / PROFILE.name
-            build_display_profile.build(repak, game / PAKS / "pakchunk0-ps5.pak", display, allow_equivalent=True, low=low)
-            build_performance_profile.build(repak, display, performance, overlay, low=low)
+            build_display_profile.build(repak, game / PAKS / "pakchunk0-ps5.pak", display,
+                                        allow_equivalent=True, low=low, allow_variant=True)
+            build_performance_profile.build(repak, display, performance, overlay,
+                                            low=low, allow_variant=True)
             os.replace(display, play / "app0" / DISPLAY)
             os.replace(performance, play / "app0" / PROFILE)
-        print("Verifying the bundled Windows runtime.", flush=True)
+        emit_progress(recomp_launcher, 0.95, "Verifying the bundled Windows runtime.")
         install_host(play, host_files, optimized)
-        write_json(stamp, {"runtime": build, "preset": preset, "size": size, "overlay": overlay,
-                          "guest_framing": runtime.get("guest_framing"), "guest_manifest": digest(WINDOWS / "guest-files.json")})
-    if optimized:
+        write_json(stamp, {
+            "runtime": build, "preset": preset, "size": list(size), "overlay": overlay,
+            "guest_framing": runtime.get("guest_framing"),
+            "guest_manifest": digest(WINDOWS / "guest-files.json"),
+            "content_version": content_version,
+            "is_reference_01000": is_reference_01000,
+            "guest_files": guest_files,
+            "size_words": size_words,
+            "canonical_title_sha256": canonical_title_sha,
+        })
+    if optimized and is_01000:
         pipeline_list = HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm")
         write_changed(play / "assets" / "pipelines" / pipeline_list.name, pipeline_list.read_bytes())
     controls = play / "anyps5-input.ini"
@@ -518,13 +657,16 @@ def run_game(args, source, game, workspace, in_place):
     pc_settings.write_input(controls, chosen)
     pc_settings.build_pak(TOOLS / "repak.exe", game / PAKS / "pakchunk0-ps5.pak", play / "app0" / PROFILE,
                           paks / pc_settings.PAK, chosen, controls, aim == "mouse", size)
-    if not args.workspace:
+    if not args.workspace and not recomp_launcher:
         try:
             write_json(KIT / "last-game.json", {"folder": str(source)})
         except OSError:
             pass
     if args.prepare_only or args.check:
-        print(f"Saros is ready in {play}", flush=True)
+        if recomp_launcher:
+            print("progress 1 Ready to play", flush=True)
+        else:
+            print(f"Saros is ready in {play}", flush=True)
         return 0
     print("Starting Saros. First launch may take several minutes to compile shaders.", flush=True)
     print("On the first-run screens, hold Enter or the controller confirm button to continue.", flush=True)
@@ -536,52 +678,151 @@ def run_game(args, source, game, workspace, in_place):
     groups = dict(build_performance_profile.REDUCED_GROUPS) if profile == "reduced-detail" else {}
     groups.update(pc_settings.applied(chosen, "group"))
     environment.update(pc_settings.applied(chosen, "env"))
-    environment.update(ANYPS5_INPUT_WATCH="1", SAROS_NATIVE_UI="1")
+    environment.update(ANYPS5_INPUT_WATCH="1")
     environment.setdefault("SAROS_DISPLAY_HZ", "0")
     rate = pc_settings.high_vblank(chosen["display", "frame_limit"], size)
     if rate:
         environment["ANYPS5_VBLANK_HZ"] = rate
     if os.environ.get("APS5_PAD_INPUT_FILE"):
         environment["APS5_PAD_INPUT_FILE"] = os.environ["APS5_PAD_INPUT_FILE"]
-    if aim == "mouse" and chosen["input", "mouse_look"] != "stick":
-        environment["SAROS_DIRECT_MOUSE"] = "1"
     if os.environ.get("SAROS_PC_TIMING_CHECK") == "1":
         environment["SAROS_PC_TIMING_CHECK"] = "1"
     mouse_enabled = "1" if aim == "mouse" else "0"
-    prompt_mode = {"default": "auto", "keyboard": "keyboard", "controller": "controller"}.get(chosen["input", "prompts"], "auto")
-    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_MENU_CURSOR="1",
-                       SAROS_PROMPT_ICONS_DIR=str(HERE / "prompt_icons"),
-                       SAROS_PROMPT_MODE=prompt_mode,
-                       SAROS_INPUT_FILE=str(controls))
+    environment.update(ANYPS5_MOUSE_PAD=mouse_enabled, SAROS_INPUT_FILE=str(controls))
+    if is_reference_01000:
+        environment["SAROS_NATIVE_UI"] = "1"
+        if aim == "mouse" and chosen["input", "mouse_look"] != "stick":
+            environment["SAROS_DIRECT_MOUSE"] = "1"
+        prompt_mode = {"default": "auto", "keyboard": "keyboard", "controller": "controller"}.get(chosen["input", "prompts"], "auto")
+        environment.update(SAROS_MENU_CURSOR="1",
+                           SAROS_PROMPT_ICONS_DIR=str(HERE / "prompt_icons"),
+                           SAROS_PROMPT_MODE=prompt_mode)
+    else:
+        for key in ("SAROS_NATIVE_UI", "SAROS_DIRECT_MOUSE", "SAROS_MENU_CURSOR",
+                    "SAROS_PROMPT_ICONS_DIR", "SAROS_PROMPT_MODE",
+                    "SAROS_CAMERA_FOV", "SAROS_DISABLE_CAMERA_SHAKE"):
+            environment.pop(key, None)
+    state_root = (workspace / "cache") if recomp_launcher else (workspace / "state")
     for variable, relative in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming"),
                                ("USERPROFILE", "Profile"), ("TEMP", "Temp"), ("TMP", "Temp")):
-        folder = workspace / "state" / relative
+        folder = state_root / relative
         folder.mkdir(parents=True, exist_ok=True)
         environment[variable] = str(folder)
+    if recomp_launcher:
+        shader_cache = workspace / "cache" / "shader_cache"
+        shader_cache.mkdir(parents=True, exist_ok=True)
+        environment["ANYPS5_SHADER_CACHE_DIR"] = str(shader_cache)
     # The NVIDIA driver ignores the LOCALAPPDATA above: its Vulkan shader cache stays in the real
     # %LOCALAPPDATA%\NVIDIA\GLCache, one folder for every Saros.exe, which stops growing near 1 GiB.
     # Once full, every pipeline is compiled again each session and new ones freeze the game.
     if "__GL_SHADER_DISK_CACHE_PATH" not in os.environ:
-        driver_cache = workspace / "state" / "Local" / "NVIDIA"
+        driver_cache = (workspace / "cache" / "nvidia") if recomp_launcher else (workspace / "state" / "Local" / "NVIDIA")
         driver_cache.mkdir(parents=True, exist_ok=True)
         environment["__GL_SHADER_DISK_CACHE_PATH"] = str(driver_cache)
-    from drop_in import ingame_menu
-    name, channel = ingame_menu.create_channel()
-    environment["SAROS_NATIVE_MENU"] = name
-    closed = threading.Event()
-    watcher = threading.Thread(target=ingame_menu.watch, args=(KIT, play, closed, size, channel), daemon=True)
-    watcher.start()
+    if "__GL_SHADER_DISK_CACHE_SIZE" not in os.environ:
+        environment["__GL_SHADER_DISK_CACHE_SIZE"] = "4294967296"
+    prefetch_startup_files(play)
+    watcher = None
+    closed = None
+    channel = None
+    if is_reference_01000:
+        from drop_in import ingame_menu
+        name, channel = ingame_menu.create_channel()
+        environment["SAROS_NATIVE_MENU"] = name
+        closed = threading.Event()
+        watcher = threading.Thread(target=ingame_menu.watch, args=(cfg_dir, play, closed, size, channel), daemon=True)
+        watcher.start()
     try:
         with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
             status = launch(play, "native-upload-scatter", env_overrides=environment, display_mode=mode, low=low, output=log,
+                            disable_native_1440p=not is_reference_01000,
                             group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size)
     finally:
-        closed.set()
-        watcher.join()
-        channel.close()
+        if closed is not None:
+            closed.set()
+        if watcher is not None:
+            watcher.join()
+        if channel is not None:
+            channel.close()
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0
+
+
+def prefetch_startup_files(play, budget_bytes=320 * 1024 * 1024):
+    """Warm Windows Standby RAM for critical startup files without locking them."""
+    try:
+        from ctypes import wintypes as wt
+
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [("dwLength", wt.DWORD), ("dwMemoryLoad", wt.DWORD),
+                        ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                        ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                        ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                        ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+
+        class MemoryRangeEntry(ctypes.Structure):
+            _fields_ = [("VirtualAddress", ctypes.c_void_p), ("NumberOfBytes", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        mem_status = MemoryStatusEx(dwLength=ctypes.sizeof(MemoryStatusEx))
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)) or mem_status.ullAvailPhys < 4 * 1024**3:
+            return
+        prefetch_fn = getattr(kernel32, "PrefetchVirtualMemory", None)
+        if prefetch_fn is None:
+            return
+        prefetch_fn.argtypes = [wt.HANDLE, ctypes.c_size_t, ctypes.POINTER(MemoryRangeEntry), wt.DWORD]
+        prefetch_fn.restype = wt.BOOL
+        kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+        kernel32.CreateFileW.restype = wt.HANDLE
+        kernel32.CreateFileMappingW.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR]
+        kernel32.CreateFileMappingW.restype = wt.HANDLE
+        kernel32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+        kernel32.MapViewOfFile.restype = ctypes.c_void_p
+        kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        kernel32.UnmapViewOfFile.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        candidates = [
+            (play / "Saros.exe", 64 * 1024 * 1024),
+            (play / "libs" / "kyty_gpu.prx", 64 * 1024 * 1024),
+            (play / "_PipelineCache" / "PPSA07631.bin", 96 * 1024 * 1024),
+            (play / "_PipelineCache" / "PPSA07631.shaders", 48 * 1024 * 1024),
+            *[(p, 32 * 1024 * 1024) for p in sorted((play / "app0" / "guest" / "content" / "paks").glob("*.utoc"))],
+        ]
+        process = kernel32.GetCurrentProcess()
+        invalid_handle = ctypes.c_void_p(-1).value
+        remaining = budget_bytes
+        for path, cap in candidates:
+            if remaining <= 0 or not path.is_file():
+                continue
+            size = min(path.stat().st_size, cap, remaining)
+            if size <= 0:
+                continue
+            fh = kernel32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x08000000, None)
+            if fh in (None, 0, invalid_handle):
+                continue
+            try:
+                mh = kernel32.CreateFileMappingW(fh, None, 0x02, 0, 0, None)
+                if not mh:
+                    continue
+                try:
+                    view = kernel32.MapViewOfFile(mh, 0x04, 0, 0, size)
+                    if not view:
+                        continue
+                    try:
+                        entry = MemoryRangeEntry(view, size)
+                        prefetch_fn(process, 1, ctypes.byref(entry), 0)
+                        remaining -= size
+                    finally:
+                        kernel32.UnmapViewOfFile(view)
+                finally:
+                    kernel32.CloseHandle(mh)
+            finally:
+                kernel32.CloseHandle(fh)
+    except Exception:
+        pass
 
 def save_gui_settings(config, args, default_workspace):
     for section in ("display", "input", "installation"):
@@ -618,10 +859,17 @@ if __name__ == "__main__":
     parser.add_argument("--workspace", "--build-dir", type=Path, help="Use a separate installation folder")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare the game without starting it")
     parser.add_argument("--check", action="store_true", help="Verify and repair the prepared installation")
+    parser.add_argument("--recomp-launcher", action="store_true",
+                        help="Run windowless with RecompLauncher progress output and {data} paths")
     args = parser.parse_args()
     if args.game and args.game_option:
         parser.error("Use one game path.")
-    graphical = args.gui or not sys.argv[1:] or (len(sys.argv) == 2 and args.game is not None)
+    recomp_launcher = is_recomp_launcher(args)
+    if recomp_launcher:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+    graphical = (not recomp_launcher) and (args.gui or not sys.argv[1:] or (len(sys.argv) == 2 and args.game is not None))
     try:
         if graphical:
             from drop_in.launcher_dialog import choose
@@ -633,7 +881,9 @@ if __name__ == "__main__":
         raise SystemExit(status)
     except (OSError, ValueError, RuntimeError, configparser.Error, subprocess.CalledProcessError) as error:
         message = str(error)
+        if recomp_launcher and isinstance(error, WrongInputError):
+            print(f"wrong-input game {message}", flush=True)
         print(f"Could not start Saros. {message}", file=sys.stderr, flush=True)
-        if graphical or not (args.prepare_only or args.check or args.workspace):
+        if not recomp_launcher and (graphical or not (args.prepare_only or args.check or args.workspace)):
             ctypes.windll.user32.MessageBoxW(None, message, "Saros", 0x10)
         raise SystemExit(1)

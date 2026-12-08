@@ -29,7 +29,8 @@ REDUCED_GROUPS = {
 
 def native_profile(data, reduced):
     start = data.index(b"[SarosNativeFXAA DeviceProfile]")
-    end = data.index(b"\n[", start)
+    end = data.find(b"\n[", start)
+    end = len(data) if end == -1 else end
     edge = 32 if reduced else 4
     additions = (f"\n+CVars=r.Nanite.MaxPixelsPerEdge={edge}\n"
                  "\n+CVars=r.DynamicRes.OperationMode=2\n"
@@ -46,11 +47,14 @@ def native_profile(data, reduced):
     return data[:end] + additions + data[end:]
 
 
-def configure(data, mode, low=False):
-    if hashlib.sha256(data).hexdigest() != (LOW_INPUT if low else INPUT):
+def configure(data, mode, low=False, *, allow_variant=False):
+    is_reference = hashlib.sha256(data).hexdigest() == (LOW_INPUT if low else INPUT)
+    if not is_reference and not allow_variant:
         raise ValueError("Expected the display profile produced by windows/build_display_profile.py")
     newline = b"\r\n" if b"\r\n" in data else b"\n"
     marker = b"[DeviceProfiles]"
+    if marker not in data:
+        raise ValueError("Missing [DeviceProfiles] section in PS5DeviceProfiles.ini")
     profiles = {"SarosPerformance": mode}
     if mode == "selectable":
         profiles = {
@@ -77,19 +81,24 @@ def configure(data, mode, low=False):
     return registered.rstrip(b"\r\n") + newline + newline.join(line.encode() for line in lines) + newline
 
 
-def build(repak, source, destination, mode, *, low=False):
+def build(repak, source, destination, mode, *, low=False, allow_variant=False):
     if low and mode != "selectable":
         raise ValueError("The 720p launcher uses the selectable device profiles")
     expected = LOW_SELECTABLE if low else (PAKS | NATIVE_PAKS)[mode]
-    if destination.exists():
-        if hashlib.sha256(destination.read_bytes()).hexdigest() == expected:
-            return
-        raise FileExistsError(f"Another file occupies {destination}")
     data = subprocess.check_output([repak, "get", source, ENTRY])
+    is_reference = hashlib.sha256(data).hexdigest() == (LOW_INPUT if low else INPUT)
+    if destination.exists():
+        if is_reference and hashlib.sha256(destination.read_bytes()).hexdigest() == expected:
+            return
+        if allow_variant and not is_reference:
+            listing = subprocess.check_output([repak, "list", destination], text=True).splitlines()
+            if listing == [ENTRY] and b"[SarosNativeFXAA DeviceProfile]" in subprocess.check_output([repak, "get", destination, ENTRY]):
+                return
+        raise FileExistsError(f"Another file occupies {destination}")
     if mode in NATIVE_PAKS:
-        profile = native_profile(configure(data, "selectable"), mode == "reduced-detail")
+        profile = native_profile(configure(data, "selectable", allow_variant=allow_variant), mode == "reduced-detail")
     else:
-        profile = configure(data, mode, low)
+        profile = configure(data, mode, low, allow_variant=allow_variant)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         root = Path(tmp)
         config = root / "src" / ENTRY
@@ -98,7 +107,7 @@ def build(repak, source, destination, mode, *, low=False):
         pak = root / "profile.pak"
         subprocess.run([repak, "pack", "--version", "V11", "--mount-point", "../../../",
                         "--path-hash-seed", "0", root / "src", pak], check=True)
-        if hashlib.sha256(pak.read_bytes()).hexdigest() != expected:
+        if is_reference and hashlib.sha256(pak.read_bytes()).hexdigest() != expected:
             raise ValueError("Packed output differs from the measured profile. Check the repak version.")
         if os.name == "nt":
             os.rename(pak, destination)
