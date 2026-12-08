@@ -4,7 +4,7 @@ Extract the entire ZIP and open Play Saros.exe. Choose your game folder or archi
 select your settings and click Play. Dragging a folder, eboot.bin or .zar onto the
 launcher preselects it. Use Prepare files or Verify / repair for setup.
 
-Use your extracted, decrypted PPSA07631 version 01.000.000 game files.
+Use your extracted, decrypted PPSA07631 version 01.000.000 or 01.005.002 game files.
 Choose the folder containing eboot.bin and sce_sys. Keep it in place.
 The launcher prepares the game inside this kit, in Saros Windows. The first start
 can take several minutes while shaders compile. For best disk use, extract the kit on
@@ -22,7 +22,9 @@ Click PC Settings in the pause menu or press F2. Choose a page, click a setting,
 then click its value to save. Back returns to the previous page. Key bindings
 lets you change keys and mouse buttons. Keyboard prompts follow the first binding at the next launch.
 Choose Controller in the launcher to use the original prompts and both sticks.
-Pause > Settings > Audio has master, music, sound effects and dialogue volume.
+Pause > Settings > Audio has master, music, sound effects and dialogue volume,
+as well as all 12 bundled voice languages on 01.000.000. You can also choose the
+default console language under Settings > Display and input > Language.
 Exit to Desktop is at the bottom of the pause menu.
 
 Windowed uses the chosen resolution. Borderless follows your desktop. Exclusive
