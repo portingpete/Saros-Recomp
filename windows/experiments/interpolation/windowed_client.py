@@ -1,4 +1,4 @@
-"""Set the Saros window to the 2560 Ã— 1440 client size used in the gameplay tests."""
+"""Set the Saros window to the requested client size in physical pixels."""
 import ctypes
 from ctypes import wintypes
 import time
@@ -25,18 +25,27 @@ def resize(pid, find_windows, timeout=5.0, *, client_size=(WIDTH, HEIGHT)):
     if not old: raise ctypes.WinError(ctypes.get_last_error())
     try:
         original_style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-        style = ((original_style & ~(win32con.WS_CAPTION | win32con.WS_THICKFRAME)) | win32con.WS_POPUP) & 0xffffffff
+        style = ((original_style & ~win32con.WS_POPUP) | win32con.WS_OVERLAPPEDWINDOW) & 0xffffffff
         exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & 0xffffffff
         dpi = user.GetDpiForWindow(hwnd)
         if not dpi: raise ctypes.WinError(ctypes.get_last_error())
         rect = wintypes.RECT(0, 0, *client_size)
         if not user.AdjustWindowRectExForDpi(ctypes.byref(rect), style, bool(win32gui.GetMenu(hwnd)), exstyle, dpi):
             raise ctypes.WinError(ctypes.get_last_error())
+        if rect.right-rect.left > before_mode["width"] or rect.bottom-rect.top > before_mode["height"]:
+            style = ((original_style & ~win32con.WS_OVERLAPPEDWINDOW) | win32con.WS_POPUP) & 0xffffffff
+            rect = wintypes.RECT(0, 0, *client_size)
+            if not user.AdjustWindowRectExForDpi(ctypes.byref(rect), style, False, exstyle, dpi):
+                raise ctypes.WinError(ctypes.get_last_error())
         if win32process.GetWindowThreadProcessId(hwnd)[1] != pid: raise RuntimeError('window owner changed before resize')
         signed_style = ctypes.c_int32(style).value
         win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, signed_style)
-        win32gui.SetWindowPos(hwnd, 0, 0, 0, rect.right-rect.left, rect.bottom-rect.top,
-                              win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER | win32con.SWP_FRAMECHANGED)
+        monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+        left, top, right, bottom = win32api.GetMonitorInfo(monitor)["Monitor"]
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        win32gui.SetWindowPos(hwnd, 0, left + max(0, (right-left-width)//2),
+                              top + max(0, (bottom-top-height)//2), width, height,
+                              win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER | win32con.SWP_FRAMECHANGED)
         deadline = time.monotonic() + timeout
         while True:
             client = win32gui.GetClientRect(hwnd)
@@ -69,25 +78,16 @@ def _windows(pid):
 
 def run_windowed(command, installation, env, *, output=None, size=(WIDTH, HEIGHT)):
     with subprocess.Popen(command, cwd=installation, env=env, stdout=output, stderr=subprocess.STDOUT if output else None) as game:
-        deadline = time.monotonic() + 90
-        configured = False
-        next_check = time.monotonic()
-        while game.poll() is None and time.monotonic() < deadline:
-            if time.monotonic() >= next_check:
-                matches = [h for h, title, visible in _windows(game.pid)
-                           if visible and ("saros" in title.lower() or "ppsa07631" in title.lower())]
-                if len(matches) == 1:
-                    x, y, right, bottom = win32gui.GetClientRect(matches[0])
-                    if not configured or (right-x, bottom-y) != size:
-                        try:
-                            resize(game.pid, _windows, client_size=size)
-                        except (OSError, RuntimeError) as error:
-                            if game.poll() is None:
-                                print(f"Window resize unavailable: {error}")
-                            break
-                        configured = True
-                next_check = time.monotonic() + 2.0
+        # Discover the window even after a long shader warm-up. Once the initial size is set,
+        # the player owns it, including any subsequent fullscreen toggle.
+        while game.poll() is None:
+            if any(visible and ("saros" in title.lower() or "ppsa07631" in title.lower())
+                   for _, title, visible in _windows(game.pid)):
+                try:
+                    resize(game.pid, _windows, client_size=size)
+                except (OSError, RuntimeError) as error:
+                    if game.poll() is None:
+                        print(f"Window resize unavailable: {error}")
+                break
             time.sleep(0.25)
-        if game.poll() is None and not configured:
-            print(f"The launcher could not verify the {size[0]} x {size[1]} window.")
         return game.wait()

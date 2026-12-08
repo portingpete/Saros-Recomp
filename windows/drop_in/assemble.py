@@ -16,7 +16,9 @@ XISO = "f80a48bc7366f8072d487639e6461b6ff402e37e1a6ed6e96efc1aa3fb27151f"
 UNWRAP = "d5fe77f593faff316b2e513cc97582f1229789c998b7f790b1ce497d85f5e21a"
 RUNTIME_SCRIPTS = (
     "drop_in/play.py", "drop_in/archive_view.py", "drop_in/controls.ini", "build_display_profile.py", "recompile_guest.py",
-    "drop_in/performance-environment.json", "drop_in/launcher_dialog.py",
+    "drop_in/performance-environment.json", "drop_in/launcher_dialog.py", "drop_in/ingame_menu.py", "drop_in/pc_settings.py",
+    "drop_in/pipelines/PPSA07631_01.000.000.kpm",
+    "drop_in/pc_display.py", "drop_in/prompt_icons.py", "drop_in/controls_dialog.py",
     "guest-files.json", "30fps-environment.json", "run_milestone.py",
     "experiments/interpolation/windowed_client.py", "experiments/interpolation/build_performance_profile.py",
 )
@@ -71,6 +73,16 @@ def assemble(a):
         out = kit / "windows" / name
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(WINDOWS / name, out)
+    prompt_icons_dir = HERE / "prompt_icons"
+    if prompt_icons_dir.is_dir():
+        target_icons = kit / "windows/drop_in/prompt_icons"
+        target_icons.mkdir(parents=True, exist_ok=True)
+        for icon in prompt_icons_dir.glob("*.png"):
+            shutil.copyfile(icon, target_icons / icon.name)
+        kenney_license = prompt_icons_dir / "LICENSE-CC0-Kenney.txt"
+        if kenney_license.is_file():
+            shutil.copyfile(kenney_license, target_icons / kenney_license.name)
+            shutil.copyfile(kenney_license, licenses / "Kenney-Input-Prompts-CC0.txt")
     with zipfile.ZipFile(a.python_zip) as python:
         python.extractall(tools / "python")
     with zipfile.ZipFile(a.pywin32) as win32:
@@ -89,6 +101,9 @@ def assemble(a):
             (tools / "SimpleXisoDrive.exe").write_bytes(archive.read("SimpleXisoDrive.exe"))
             (licenses / "SimpleXisoDrive.txt").write_bytes(archive.read("LICENSE.txt"))
     shutil.copyfile(HERE / "START.txt", kit / "START.txt")
+    recomp_manifest = WINDOWS.parent / "recomplauncher.json"
+    if recomp_manifest.is_file():
+        shutil.copyfile(recomp_manifest, kit / "recomplauncher.json")
     subprocess.run([str(a.cxx.resolve()), "-std=c++17", "-O2", "-s", "-static", "-municode",
                     "-Wl,--no-insert-timestamp", HERE / "PlaySaros.cpp", "-lshlwapi",
                     "-o", kit / "Play Saros.exe"], check=True)

@@ -1,0 +1,454 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Saros on Windows",
+  "repo": "portingpete/Saros-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your decrypted PS5 Saros folder (PPSA07631, v01.000.000 or v01.005.002)",
+      "help": "Pick the folder containing eboot.bin and sce_sys/param.json.",
+      "role": "game",
+      "formats": [
+        { "type": "folder" }
+      ],
+      "check": {
+        "file": "eboot.bin",
+        "ids": ["PPSA07631"]
+      }
+    }
+  ],
+  "prepare": {
+    "program": ["Play Saros.exe"],
+    "args": ["--prepare-only", "--recomp-launcher", "--game={input:game}", "--workspace", "{data}"],
+    "label": "Windows binaries and display profiles",
+    "done": ["{data}/prepared.json", "{data}/play/Saros.exe"],
+    "keeps_copy": false
+  },
+  "start": {
+    "program": ["Play Saros.exe"],
+    "args": ["--recomp-launcher", "--game={input:game}", "--workspace", "{data}"]
+  },
+  "saves": [
+    "{data}/play/_sd",
+    "{data}/display.ini",
+    "{data}/settings.ini",
+    "{data}/play/anyps5-input.ini"
+  ],
+  "folders": {
+    "logs": [{ "path": "{data}" }],
+    "data": [{ "path": "{data}" }]
+  },
+  "actions": [
+    {
+      "id": "clear_cache",
+      "label": "Clear Shader Cache",
+      "help": "Remove compiled shader and driver caches after a GPU driver change.",
+      "clear": "data/cache"
+    }
+  ],
+  "looks": {
+    "graphics": "vulkan"
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/display.ini" }]
+    },
+    {
+      "id": "settings",
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }]
+    }
+  ],
+  "groups": [
+    { "id": "Display" },
+    { "id": "Graphics" },
+    { "id": "Post-Processing", "advanced": true },
+    { "id": "Controls" }
+  ],
+  "settings": [
+    {
+      "id": "profile",
+      "label": "Gameplay Profile",
+      "help": "Balances native rendering fidelity against frame rate.",
+      "group": "Display",
+      "in": "main",
+      "choices": [
+        { "label": "Automatic (Performance)", "set": { "display/profile": "auto" } },
+        { "label": "Performance", "set": { "display/profile": "performance" } },
+        { "label": "Fast", "set": { "display/profile": "fast" } },
+        { "label": "Fast · Reduced Detail", "set": { "display/profile": "reduced-detail" } },
+        { "label": "Classic", "set": { "display/profile": "classic" } }
+      ],
+      "defaults": { "display/profile": "auto" }
+    },
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "help": "Choose windowed, borderless desktop fullscreen, or exclusive fullscreen.",
+      "group": "Display",
+      "in": "main",
+      "choices": [
+        { "label": "Windowed", "set": { "display/mode": "windowed" } },
+        { "label": "Borderless Fullscreen", "set": { "display/mode": "borderless" } },
+        { "label": "Exclusive Fullscreen", "set": { "display/mode": "exclusive" } }
+      ],
+      "defaults": { "display/mode": "windowed" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "help": "Internal and window resolution. Borderless mode always uses desktop resolution.",
+      "group": "Display",
+      "in": "main",
+      "choices": [
+        { "label": "Desktop Resolution", "set": { "display/preset": "desktop" } },
+        { "label": "1280 × 720 (720p)", "set": { "display/preset": "720p60" } },
+        { "label": "1920 × 1080 (1080p)", "set": { "display/preset": "1080p" } },
+        { "label": "2560 × 1080 (Ultrawide)", "set": { "display/preset": "2560x1080" } },
+        { "label": "2560 × 1440 (1440p)", "set": { "display/preset": "1440p120" } },
+        { "label": "3440 × 1440 (Ultrawide)", "set": { "display/preset": "3440x1440" } },
+        { "label": "3840 × 2160 (4K)", "set": { "display/preset": "2160p" } }
+      ],
+      "defaults": { "display/preset": "1440p120" }
+    },
+    {
+      "id": "vsync",
+      "label": "Vertical Sync",
+      "help": "Synchronize frames with monitor vertical blanking to prevent tearing.",
+      "group": "Display",
+      "in": "settings",
+      "choices": [
+        { "label": "Off", "set": { "display/vsync": "off" } },
+        { "label": "On", "set": { "display/vsync": "on" } }
+      ],
+      "defaults": { "display/vsync": "off" }
+    },
+    {
+      "id": "frame_limit",
+      "label": "Frame-Rate Limit",
+      "help": "Maximum rendered frame rate. Higher caps raise the guest flip clock automatically.",
+      "group": "Display",
+      "in": "settings",
+      "choices": [
+        { "label": "Preset (120 FPS)", "set": { "display/frame_limit": "default" } },
+        { "label": "30 FPS", "set": { "display/frame_limit": "30" } },
+        { "label": "60 FPS", "set": { "display/frame_limit": "60" } },
+        { "label": "90 FPS", "set": { "display/frame_limit": "90" } },
+        { "label": "120 FPS", "set": { "display/frame_limit": "120" } },
+        { "label": "144 FPS", "set": { "display/frame_limit": "144" } },
+        { "label": "165 FPS", "set": { "display/frame_limit": "165" } },
+        { "label": "240 FPS", "set": { "display/frame_limit": "240" } },
+        { "label": "Uncapped", "set": { "display/frame_limit": "0" } }
+      ],
+      "defaults": { "display/frame_limit": "default" }
+    },
+    {
+      "id": "refresh_rate",
+      "label": "Exclusive Refresh Rate",
+      "help": "Target monitor refresh rate when using Exclusive Fullscreen mode.",
+      "group": "Display",
+      "advanced": true,
+      "in": "settings",
+      "choices": [
+        { "label": "Display Default", "set": { "display/refresh_rate": "default" } },
+        { "label": "60 Hz", "set": { "display/refresh_rate": "60" } },
+        { "label": "75 Hz", "set": { "display/refresh_rate": "75" } },
+        { "label": "100 Hz", "set": { "display/refresh_rate": "100" } },
+        { "label": "120 Hz", "set": { "display/refresh_rate": "120" } },
+        { "label": "144 Hz", "set": { "display/refresh_rate": "144" } },
+        { "label": "165 Hz", "set": { "display/refresh_rate": "165" } },
+        { "label": "240 Hz", "set": { "display/refresh_rate": "240" } },
+        { "label": "360 Hz", "set": { "display/refresh_rate": "360" } }
+      ],
+      "defaults": { "display/refresh_rate": "default" }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "help": "Default console language for menus, subtitles, and voice dialogue.",
+      "group": "Display",
+      "in": "settings",
+      "choices": [
+        { "label": "System Default (English)", "set": { "display/language": "default" } },
+        { "label": "Match Windows Locale", "set": { "display/language": "auto" } },
+        { "label": "English (US)", "set": { "display/language": "1" } },
+        { "label": "English (UK)", "set": { "display/language": "18" } },
+        { "label": "French (Français)", "set": { "display/language": "2" } },
+        { "label": "French (Canada)", "set": { "display/language": "22" } },
+        { "label": "German (Deutsch)", "set": { "display/language": "4" } },
+        { "label": "Italian (Italiano)", "set": { "display/language": "5" } },
+        { "label": "Spanish (Spain)", "set": { "display/language": "3" } },
+        { "label": "Spanish (LatAm)", "set": { "display/language": "20" } },
+        { "label": "Portuguese (Portugal)", "set": { "display/language": "7" } },
+        { "label": "Portuguese (Brazil)", "set": { "display/language": "17" } },
+        { "label": "Polish (Polski)", "set": { "display/language": "16" } },
+        { "label": "Russian", "set": { "display/language": "8" } },
+        { "label": "Japanese", "set": { "display/language": "0" } },
+        { "label": "Arabic", "set": { "display/language": "21" } },
+        { "label": "Korean", "set": { "display/language": "9" } },
+        { "label": "Simplified Chinese", "set": { "display/language": "11" } },
+        { "label": "Traditional Chinese", "set": { "display/language": "10" } },
+        { "label": "Dutch", "set": { "display/language": "6" } },
+        { "label": "Finnish", "set": { "display/language": "12" } },
+        { "label": "Swedish", "set": { "display/language": "13" } },
+        { "label": "Danish", "set": { "display/language": "14" } },
+        { "label": "Norwegian", "set": { "display/language": "15" } },
+        { "label": "Thai", "set": { "display/language": "27" } }
+      ],
+      "defaults": { "display/language": "default" }
+    },
+    {
+      "id": "fov",
+      "label": "Gameplay Field of View",
+      "help": "Horizontal gameplay camera FOV. Fine-tune in 1-degree steps in-game via F2.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Camera", "set": { "graphics/fov": "default" } },
+        { "label": "70°", "set": { "graphics/fov": "70" } },
+        { "label": "75°", "set": { "graphics/fov": "75" } },
+        { "label": "80°", "set": { "graphics/fov": "80" } },
+        { "label": "85°", "set": { "graphics/fov": "85" } },
+        { "label": "90°", "set": { "graphics/fov": "90" } },
+        { "label": "95°", "set": { "graphics/fov": "95" } },
+        { "label": "100°", "set": { "graphics/fov": "100" } },
+        { "label": "105°", "set": { "graphics/fov": "105" } },
+        { "label": "110°", "set": { "graphics/fov": "110" } },
+        { "label": "120°", "set": { "graphics/fov": "120" } }
+      ],
+      "defaults": { "graphics/fov": "default" }
+    },
+    {
+      "id": "anti_aliasing",
+      "label": "Anti-Aliasing",
+      "help": "Edge smoothing method.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "FXAA (Profile Default)", "set": { "graphics/anti_aliasing": "default" } },
+        { "label": "Temporal (TAA)", "set": { "graphics/anti_aliasing": "taa" } },
+        { "label": "Temporal Super Resolution (TSR)", "set": { "graphics/anti_aliasing": "tsr" } },
+        { "label": "Off", "set": { "graphics/anti_aliasing": "off" } }
+      ],
+      "defaults": { "graphics/anti_aliasing": "default" }
+    },
+    {
+      "id": "shadows",
+      "label": "Shadow Quality",
+      "help": "Shadow map and Virtual Shadow Map detail.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Profile Default", "set": { "graphics/shadows": "default" } },
+        { "label": "Low", "set": { "graphics/shadows": "0" } },
+        { "label": "Medium", "set": { "graphics/shadows": "1" } },
+        { "label": "High", "set": { "graphics/shadows": "2" } },
+        { "label": "Highest", "set": { "graphics/shadows": "3" } }
+      ],
+      "defaults": { "graphics/shadows": "default" }
+    },
+    {
+      "id": "anisotropic",
+      "label": "Anisotropic Filtering",
+      "help": "Sharpens textures viewed at shallow angles.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Default", "set": { "graphics/anisotropic": "default" } },
+        { "label": "Off", "set": { "graphics/anisotropic": "1" } },
+        { "label": "2x", "set": { "graphics/anisotropic": "2" } },
+        { "label": "4x", "set": { "graphics/anisotropic": "4" } },
+        { "label": "8x", "set": { "graphics/anisotropic": "8" } },
+        { "label": "16x", "set": { "graphics/anisotropic": "16" } }
+      ],
+      "defaults": { "graphics/anisotropic": "default" }
+    },
+    {
+      "id": "ambient_occlusion",
+      "label": "Ambient Occlusion",
+      "help": "Screen-space and short-range Lumen contact shadowing.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/ambient_occlusion": "default" } },
+        { "label": "Off", "set": { "graphics/ambient_occlusion": "off" } }
+      ],
+      "defaults": { "graphics/ambient_occlusion": "default" }
+    },
+    {
+      "id": "texture_filter",
+      "label": "Texture Filtering",
+      "help": "Override texture magnification and mipmap filtering on world surfaces.",
+      "group": "Graphics",
+      "advanced": true,
+      "in": "settings",
+      "choices": [
+        { "label": "Original", "set": { "graphics/texture_filter": "default" } },
+        { "label": "Nearest", "set": { "graphics/texture_filter": "nearest" } },
+        { "label": "Bilinear", "set": { "graphics/texture_filter": "bilinear" } },
+        { "label": "Trilinear", "set": { "graphics/texture_filter": "trilinear" } }
+      ],
+      "defaults": { "graphics/texture_filter": "default" }
+    },
+    {
+      "id": "screen_shake",
+      "label": "Camera Shake",
+      "help": "Enable or disable gameplay camera shake.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/screen_shake": "default" } },
+        { "label": "Off", "set": { "graphics/screen_shake": "off" } }
+      ],
+      "defaults": { "graphics/screen_shake": "default" }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion Blur",
+      "help": "Enable or disable camera and object motion blur.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/motion_blur": "default" } },
+        { "label": "Off", "set": { "graphics/motion_blur": "off" } }
+      ],
+      "defaults": { "graphics/motion_blur": "default" }
+    },
+    {
+      "id": "bloom",
+      "label": "Bloom",
+      "help": "Enable or disable post-process bloom glow.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/bloom": "default" } },
+        { "label": "Off", "set": { "graphics/bloom": "off" } }
+      ],
+      "defaults": { "graphics/bloom": "default" }
+    },
+    {
+      "id": "depth_of_field",
+      "label": "Depth of Field",
+      "help": "Enable or disable cinematic depth-of-field blur.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/depth_of_field": "default" } },
+        { "label": "Off", "set": { "graphics/depth_of_field": "off" } }
+      ],
+      "defaults": { "graphics/depth_of_field": "default" }
+    },
+    {
+      "id": "film_grain",
+      "label": "Film Grain",
+      "help": "Enable or disable film grain noise.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/film_grain": "default" } },
+        { "label": "Off", "set": { "graphics/film_grain": "off" } }
+      ],
+      "defaults": { "graphics/film_grain": "default" }
+    },
+    {
+      "id": "chromatic_aberration",
+      "label": "Chromatic Aberration",
+      "help": "Enable or disable lens color fringing at screen edges.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/chromatic_aberration": "default" } },
+        { "label": "Off", "set": { "graphics/chromatic_aberration": "off" } }
+      ],
+      "defaults": { "graphics/chromatic_aberration": "default" }
+    },
+    {
+      "id": "vignette",
+      "label": "Vignette",
+      "help": "Enable or disable screen-corner vignette darkening.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/vignette": "default" } },
+        { "label": "Off", "set": { "graphics/vignette": "off" } }
+      ],
+      "defaults": { "graphics/vignette": "default" }
+    },
+    {
+      "id": "lens_flare",
+      "label": "Lens Flare",
+      "help": "Enable or disable bright light source lens flare streaks.",
+      "group": "Post-Processing",
+      "in": "settings",
+      "choices": [
+        { "label": "Game Setting", "set": { "graphics/lens_flare": "default" } },
+        { "label": "Off", "set": { "graphics/lens_flare": "off" } }
+      ],
+      "defaults": { "graphics/lens_flare": "default" }
+    },
+    {
+      "id": "aim",
+      "label": "Camera Input",
+      "help": "Use mouse and keyboard or a controller.",
+      "group": "Controls",
+      "in": "main",
+      "choices": [
+        { "label": "Mouse and Keyboard", "set": { "input/aim": "mouse" } },
+        { "label": "Controller", "set": { "input/aim": "controller" } }
+      ],
+      "defaults": { "input/aim": "mouse" }
+    },
+    {
+      "id": "mouse_look",
+      "label": "Mouse Aiming",
+      "help": "Direct camera input or virtual right-stick emulation.",
+      "group": "Controls",
+      "in": "settings",
+      "choices": [
+        { "label": "Direct Camera Input", "set": { "input/mouse_look": "default" } },
+        { "label": "Virtual Right Stick", "set": { "input/mouse_look": "stick" } }
+      ],
+      "defaults": { "input/mouse_look": "default" }
+    },
+    {
+      "id": "prompts",
+      "label": "Button Prompts",
+      "help": "Switch button icons automatically or lock them to one input device.",
+      "group": "Controls",
+      "in": "settings",
+      "choices": [
+        { "label": "Automatic", "set": { "input/prompts": "default" } },
+        { "label": "Keyboard and Mouse", "set": { "input/prompts": "keyboard" } },
+        { "label": "Controller", "set": { "input/prompts": "controller" } }
+      ],
+      "defaults": { "input/prompts": "default" }
+    },
+    {
+      "id": "mouse_sensitivity",
+      "label": "Mouse Sensitivity",
+      "help": "Scale mouse look speed relative to your input configuration.",
+      "group": "Controls",
+      "in": "settings",
+      "choices": [
+        { "label": "Use Input File", "set": { "input/mouse_sensitivity": "default" } },
+        { "label": "0.5x", "set": { "input/mouse_sensitivity": "0.5" } },
+        { "label": "0.75x", "set": { "input/mouse_sensitivity": "0.75" } },
+        { "label": "1x", "set": { "input/mouse_sensitivity": "1" } },
+        { "label": "1.25x", "set": { "input/mouse_sensitivity": "1.25" } },
+        { "label": "1.5x", "set": { "input/mouse_sensitivity": "1.5" } },
+        { "label": "2x", "set": { "input/mouse_sensitivity": "2" } },
+        { "label": "3x", "set": { "input/mouse_sensitivity": "3" } }
+      ],
+      "defaults": { "input/mouse_sensitivity": "default" }
+    }
+  ]
+}

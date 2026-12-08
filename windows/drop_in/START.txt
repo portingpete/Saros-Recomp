@@ -4,7 +4,7 @@ Extract the entire ZIP and open Play Saros.exe. Choose your game folder or archi
 select your settings and click Play. Dragging a folder, eboot.bin or .zar onto the
 launcher preselects it. Use Prepare files or Verify / repair for setup.
 
-Use your extracted, decrypted PPSA07631 version 01.000.000 game files.
+Use your extracted, decrypted PPSA07631 version 01.000.000 or 01.005.002 game files.
 Choose the folder containing eboot.bin and sce_sys. Keep it in place.
 The launcher prepares the game inside this kit, in Saros Windows. The first start
 can take several minutes while shaders compile. For best disk use, extract the kit on
@@ -18,10 +18,19 @@ The helper's source and releases are at github.com/purelogiccode/SimpleXisoDrive
 Use an NTFS workspace and enable Windows Developer Mode for cross-drive links.
 Keep the archive at the same path between launches.
 
-At 1440p, Performance uses native FXAA. Fast keeps the same detail settings and
-skips redundant target refreshes. Fast with reduced detail lowers geometry and
-scene detail. Classic uses the earlier renderer at either resolution. Select 720p
-for a 60 FPS cap, borderless to fill the desktop, or Controller for both gamepad sticks.
+Click PC Settings in the pause menu or press F2. Choose a page, click a setting,
+then click its value to save. Back returns to the previous page. Key bindings
+lets you change keys and mouse buttons. Keyboard prompts follow the first binding at the next launch.
+Choose Controller in the launcher to use the original prompts and both sticks.
+Pause > Settings > Audio has master, music, sound effects and dialogue volume,
+as well as all 12 bundled voice languages on 01.000.000. You can also choose the
+default console language under Settings > Display and input > Language.
+Exit to Desktop is at the bottom of the pause menu.
+
+Windowed uses the chosen resolution. Borderless follows your desktop. Exclusive
+fullscreen uses the selected mode and refresh rate if the display supports it.
+The renderer uses full internal resolution. Settings marked * need a restart for
+the full change, including higher frame limits. FPS depends on the hardware.
 
 On the first two screens, hold Enter, Space, or controller Cross for about
 three seconds. In the Movement & Camera tutorial, use WASD to walk and the

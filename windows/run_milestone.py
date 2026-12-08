@@ -86,12 +86,13 @@ def main():
 
 
 def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=False, output=None,
-           disable_native_1440p=False, group_overrides=None):
+           disable_native_1440p=False, group_overrides=None, video_overrides=None, size=None):
     directory = play / GUEST_CONFIG.lstrip("/")
     original = directory / "gameusersettings.ini"
     groups = GROUPS.copy()
     video = VIDEO.copy()
     width, height, rate = (1280, 720, 60) if low else (2560, 1440, 120)
+    width, height = size or (width, height)
     video.update(ResolutionSizeX=str(width), ResolutionSizeY=str(height),
                  LastUserConfirmedResolutionSizeX=str(width), LastUserConfirmedResolutionSizeY=str(height),
                  FrameRateLimit=f"{rate:.6f}")
@@ -101,9 +102,13 @@ def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=Fa
         video["bUseVSync"] = "False"
     if group_overrides:
         groups.update(group_overrides)
+    if video_overrides:
+        video.update(video_overrides)
     text = settings(original.read_text(encoding="utf-8-sig") if original.exists() else "", groups, video)
     directory.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANYPS5_", "APS5_", "KYTY_", "SAROS_"))}
+    if os.environ.get("ANYPS5_LANGUAGE", "").strip():
+        env["ANYPS5_LANGUAGE"] = os.environ["ANYPS5_LANGUAGE"].strip()
     env.update(json.loads((HERE / "30fps-environment.json").read_text(encoding="utf-8")))
     env["ANYPS5_SHADER_CACHE_DIR"] = str(play / "shader_cache")
     if profile:
@@ -116,9 +121,12 @@ def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=Fa
     if env_overrides:
         env.update(env_overrides)
     if low:
-        env.update(APS5_OUTPUT_RESOLUTION=f"{width}x{height}", ANYPS5_VBLANK_HZ=str(rate),
+        env.update(APS5_OUTPUT_RESOLUTION=f"{width}x{height}", ANYPS5_VBLANK_HZ=(env_overrides or {}).get("ANYPS5_VBLANK_HZ", str(rate)),
                    SAROS_EXCLUSIVE_1440P120="0")
-    if low or disable_native_1440p:
+    if size:
+        env.update(APS5_OUTPUT_RESOLUTION=f"{width}x{height}", SAROS_EXCLUSIVE_1440P120="1" if display_mode == "exclusive" else "0",
+                   ANYPS5_FULLSCREEN="borderless" if display_mode == "exclusive" else display_mode)
+    if (low and not size) or disable_native_1440p:
         env.pop("APS5_SAROS_NATIVE_1440P", None)
     with tempfile.NamedTemporaryFile(dir=directory, prefix="saros-gameplay-", suffix=".ini", delete=False) as stream:
         config = Path(stream.name)
@@ -128,7 +136,7 @@ def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=Fa
                f"-GameUserSettingsINI={GUEST_CONFIG}/{config.name}"]
         if profile:
             cmd.append("-DeviceProfile=" + PROFILES[profile])
-            if display_mode == "borderless":
+            if display_mode in ("borderless", "exclusive"):
                 return subprocess.run(cmd, cwd=play, env=env, stdout=output,
                                       stderr=subprocess.STDOUT if output else None).returncode
             from experiments.interpolation.windowed_client import run_windowed
