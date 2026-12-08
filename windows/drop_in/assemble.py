@@ -101,6 +101,9 @@ def assemble(a):
             (tools / "SimpleXisoDrive.exe").write_bytes(archive.read("SimpleXisoDrive.exe"))
             (licenses / "SimpleXisoDrive.txt").write_bytes(archive.read("LICENSE.txt"))
     shutil.copyfile(HERE / "START.txt", kit / "START.txt")
+    recomp_manifest = WINDOWS.parent / "recomplauncher.json"
+    if recomp_manifest.is_file():
+        shutil.copyfile(recomp_manifest, kit / "recomplauncher.json")
     subprocess.run([str(a.cxx.resolve()), "-std=c++17", "-O2", "-s", "-static", "-municode",
                     "-Wl,--no-insert-timestamp", HERE / "PlaySaros.cpp", "-lshlwapi",
                     "-o", kit / "Play Saros.exe"], check=True)
