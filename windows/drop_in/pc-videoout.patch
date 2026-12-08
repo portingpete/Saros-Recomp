@@ -45,10 +45,10 @@ index 007c3d8..6b75b0c 100644
      "MouseInput.cpp.obj",
 diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
 new file mode 100644
-index 0000000..bc9fafe
+index 0000000..df6f1df
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
 +
@@ -68,6 +68,7 @@ index 0000000..bc9fafe
 +bool PausePointer(double x, double y, PointerAction action);
 +void NotifyInputSource(bool keyboardMouse);
 +void TickPrompts();
++void UnlockBundledLanguages();
 +
 +}
 +
@@ -169,10 +170,10 @@ index ccfb26a..9fdd3a0 100644
          return TRUE;
 diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
 new file mode 100644
-index 0000000..ea0df56
+index 0000000..a85ca01
 --- /dev/null
 +++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
-@@ -0,0 +1,2398 @@
+@@ -0,0 +1,2664 @@
 +#include "prx/libSceVideoOut/include/GameUi.hpp"
 +
 +#ifndef NOMINMAX
@@ -2226,35 +2227,30 @@ index 0000000..ea0df56
 +    return true;
 +}
 +
-+bool discoverAssets() {
-+    if (!promptImageClass) promptImageClass = Find("Image", "", "Class");
-+    if (!promptHmqImageClass) promptHmqImageClass = Find("HmqImage", "", "Class");
-+    if (!promptButtonGuideClass) promptButtonGuideClass = Find("ButtonGuideWidget", "", "Class");
-+    if (!promptSetDesiredSize) promptSetDesiredSize = Find("SetDesiredSizeOverride", "Image", "Function");
-+    if (!promptLocalSize) promptLocalSize = Find("GetLocalSize", "SlateBlueprintLibrary", "Function");
-+    if (!promptSlateLibrary) promptSlateLibrary = Find("Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary");
-+    if (!promptGeometry) promptGeometry = Find("GetCachedGeometry", "Widget", "Function");
-+    if (!promptImageClass && !promptHmqImageClass) return false;
++// Engine classes and functions the prompt code calls, found by the object pass below (tickScan) like Find() would.
++struct PendingLookup {
++    const char* name;
++    const char* outer;
++    const char* type;
++    Object** target;
++};
 +
++std::array<PendingLookup, 7> promptLookups{{
++    {"Image", "", "Class", &promptImageClass},
++    {"HmqImage", "", "Class", &promptHmqImageClass},
++    {"ButtonGuideWidget", "", "Class", &promptButtonGuideClass},
++    {"SetDesiredSizeOverride", "Image", "Function", &promptSetDesiredSize},
++    {"GetLocalSize", "SlateBlueprintLibrary", "Function", &promptLocalSize},
++    {"Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary", &promptSlateLibrary},
++    {"GetCachedGeometry", "Widget", "Function", &promptGeometry},
++}};
++
++// Codepoints of the KeyVisuals asset and slot textures it names. No object scan here: the asset itself and the
++// textures by name are found by the object pass.
++bool resolveVisualCodes() {
++    if (!promptImageClass && !promptHmqImageClass) return false;
 +    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
 +    if (!Readable(ObjectArray, sizeof(Chunks)) || !array->objects) return false;
-+    for (std::int32_t i = 0; i < array->count; ++i) {
-+        Object* obj = array->objects[i / 65536][i % 65536].object;
-+        if (!obj || !obj->type || !Readable(reinterpret_cast<std::uintptr_t>(obj), sizeof(Object))) continue;
-+        if (!visualsAsset && NameIs(obj, "DA_InputKeyVisuals")) {
-+            visualsAsset = obj;
-+            visualsSerial = serialOf(obj);
-+            continue;
-+        }
-+        if (!NameIs(obj->type, "Texture2D")) continue;
-+        for (int s = 0; s < SlotCount; ++s) {
-+            if (!slots[s].psTex && NameIs(obj, slots[s].assetName)) {
-+                slots[s].psTex = obj;
-+                slots[s].psSerial = serialOf(obj);
-+                rootObject(obj);
-+            }
-+        }
-+    }
 +    if (visualsAsset && Readable(reinterpret_cast<std::uintptr_t>(visualsAsset), 0x80)) {
 +        const auto* assetBytes = reinterpret_cast<const std::uint8_t*>(visualsAsset);
 +        std::uintptr_t dataPtr = 0;
@@ -2449,39 +2445,210 @@ index 0000000..ea0df56
 +    }
 +}
 +
-+int refreshAllPrompts(bool useKbm, bool fullObjectScan) {
++// The prompt widgets, the slot textures, the KeyVisuals asset and the engine classes are found by one pass over the
++// engine's object array that is spread over frames: each tick reads objects for a small time budget
++// (SAROS_PROMPT_SCAN_US, default 400 us) and sorts them by their class, remembered per class for the pass. The pass
++// runs on the game thread, where the array's objects are alive, so it makes no system call per object.
++// Before, the whole array was read with a VirtualQuery per object every 150 ms (and again every second while an
++// icon was missing): 60-80 ms of the game thread each time, a hitch every ~156 ms in gameplay and menus.
++enum : std::uint8_t { KindImage = 1, KindButtonGuide = 2, KindTexture2D = 4 };
++
++struct PromptScan {
++    std::int32_t cursor = 0;
++    std::unordered_map<const Object*, std::uint8_t> kinds;
++    LARGE_INTEGER passStart{};
++    LONGLONG busy = 0;
++    LONGLONG longestTick = 0;
++    std::int32_t ticks = 0;
++    std::uint64_t passes = 0;
++    ULONGLONG nextReport = 0;
++} promptScan;
++
++LONGLONG qpcFrequency() {
++    static const LONGLONG frequency = [] {
++        LARGE_INTEGER f{};
++        QueryPerformanceFrequency(&f);
++        return f.QuadPart;
++    }();
++    return frequency;
++}
++
++LONGLONG scanBudget() {
++    static const LONGLONG budget = [] {
++        long us = 400;
++        if (const char* value = std::getenv("SAROS_PROMPT_SCAN_US")) {
++            char* end = nullptr;
++            const long parsed = std::strtol(value, &end, 10);
++            if (end != value && parsed >= 50 && parsed <= 20000) us = parsed;
++        }
++        return qpcFrequency() * us / 1000000;
++    }();
++    return budget;
++}
++
++double qpcMs(LONGLONG ticks) {
++    return static_cast<double>(ticks) * 1000.0 / static_cast<double>(qpcFrequency());
++}
++
++bool lookupsPending() {
++    for (const auto& lookup : promptLookups) {
++        if (!*lookup.target) return true;
++    }
++    return false;
++}
++
++bool slotTextureMissing() {
++    for (const auto& slot : slots) {
++        if (!slot.psTex) return true;
++    }
++    return false;
++}
++
++std::uint8_t classKind(Object* type) {
++    const auto it = promptScan.kinds.find(type);
++    if (it != promptScan.kinds.end()) return it->second;
++    std::uint8_t kind = 0;
++    int depth = 0;
++    for (Object* cls = type; cls && depth < 64; cls = field(cls, 0x40), ++depth) {
++        if (cls == promptImageClass || cls == promptHmqImageClass) kind |= KindImage;
++        if (cls == promptButtonGuideClass) kind |= KindButtonGuide;
++    }
++    if (NameIs(type, "Texture2D")) kind |= KindTexture2D;
++    promptScan.kinds.emplace(type, kind);
++    return kind;
++}
++
++bool tracked(const Object* widget) {
++    for (const auto& sw : swapped) {
++        if (sw.widget == widget) return true;
++    }
++    return false;
++}
++
++// A widget showing a controller icon: track it and give it the wanted icon at once.
++void trackPromptWidget(Object* img, bool useKbm, bool apply) {
++    const int slot = findSlotByPsTex(field(img, ImageResourceOffset));
++    if (slot < 0) return;
++    const bool fresh = !tracked(img);
++    SwappedWidget* sw = findOrTrackWidget(img, slot);
++    if (fresh && sw && apply) applyWidgetPrompt(*sw, useKbm);
++}
++
++void scanObject(Object* obj, bool& pending, bool missing, bool useKbm, bool apply) {
++    Object* type = obj->type;
++    if (!type) return;
++    if (pending) {
++        for (auto& lookup : promptLookups) {
++            if (*lookup.target || !NameIs(obj, lookup.name) || !NameIs(type, lookup.type)) continue;
++            if (*lookup.outer && !(obj->outer && NameIs(obj->outer, lookup.outer))) continue;
++            *lookup.target = obj;
++            promptScan.kinds.clear();
++        }
++        pending = lookupsPending();
++    }
++    if (!visualsAsset && NameIs(obj, "DA_InputKeyVisuals")) {
++        visualsAsset = obj;
++        visualsSerial = serialOf(obj);
++        return;
++    }
++    const std::uint8_t kind = classKind(type);
++    if (kind & KindTexture2D) {
++        if (!missing) return;
++        for (int s = 0; s < SlotCount; ++s) {
++            if (!slots[s].psTex && NameIs(obj, slots[s].assetName)) {
++                slots[s].psTex = obj;
++                slots[s].psSerial = serialOf(obj);
++                rootObject(obj);
++            }
++        }
++        return;
++    }
++    if (kind & KindButtonGuide) {
++        Object* img = field(obj, 0x388);
++        if (img && Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) {
++            Object* res = field(img, ImageResourceOffset);
++            if (res && findSlotByPsTex(res) < 0 && !isOurKbTex(res) && res->type) {
++                static std::vector<Object*> loggedUnknown;
++                if (std::find(loggedUnknown.begin(), loggedUnknown.end(), res) == loggedUnknown.end() && loggedUnknown.size() < 16) {
++                    loggedUnknown.push_back(res);
++                    std::fprintf(stderr, "[pc-prompts] unseen ButtonGuide tex=%s type=%s on %s\n",
++                                 NameStr(res).c_str(), NameStr(res->type).c_str(), NameStr(obj).c_str());
++                }
++            }
++        }
++        return;
++    }
++    if (kind & KindImage) trackPromptWidget(obj, useKbm, apply);
++}
++
++// One slice of the object pass. apply: new prompt widgets get their icon at once (once the mode is known).
++void tickScan(bool useKbm, bool apply) {
++    if (!Readable(ObjectArray, sizeof(Chunks))) return;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    if (!array->objects) return;
++    const std::int32_t count = array->count;
++    if (count <= 0) return;
++    LARGE_INTEGER start{}, now{};
++    QueryPerformanceCounter(&start);
++    if (promptScan.cursor == 0 && promptScan.ticks == 0) {
++        promptScan.passStart = start;
++        promptScan.kinds.clear();  // a class may have been unloaded and its memory reused since the last pass
++    }
++    bool pending = lookupsPending();
++    const bool missing = slotTextureMissing();
++    const LONGLONG budget = scanBudget();
++    std::int32_t i = std::min(promptScan.cursor, count);
++    while (i < count) {
++        const std::int32_t stop = std::min(count, i + 512);
++        for (; i < stop; ++i) {
++            const Item& item = array->objects[i / 65536][i % 65536];
++            if (item.object && (item.flags & 0x10200000) == 0) scanObject(item.object, pending, missing, useKbm, apply);
++        }
++        QueryPerformanceCounter(&now);
++        if (now.QuadPart - start.QuadPart >= budget) break;
++    }
++    QueryPerformanceCounter(&now);
++    const LONGLONG spent = now.QuadPart - start.QuadPart;
++    promptScan.busy += spent;
++    promptScan.longestTick = std::max(promptScan.longestTick, spent);
++    ++promptScan.ticks;
++    if (i < count) {
++        promptScan.cursor = i;
++        return;
++    }
++    ++promptScan.passes;
++    const ULONGLONG wall = GetTickCount64();
++    if (promptScan.passes <= 3 || wall >= promptScan.nextReport) {
++        promptScan.nextReport = wall + 300000;
++        std::fprintf(stderr, "[pc-prompts] object pass %llu: %d objects in %.0f ms over %d ticks, %.1f ms reading (longest tick %.2f ms), %zu prompt widgets tracked\n",
++                     static_cast<unsigned long long>(promptScan.passes), count, qpcMs(now.QuadPart - promptScan.passStart.QuadPart),
++                     promptScan.ticks, qpcMs(promptScan.busy), qpcMs(promptScan.longestTick), swapped.size());
++    }
++    promptScan.cursor = 0;
++    promptScan.ticks = 0;
++    promptScan.busy = 0;
++    promptScan.longestTick = 0;
++}
++
++// Prompt widgets of the pause menu and the PC settings menu, right when they are built (no wait for the object pass).
++void trackMenuPrompts(bool useKbm) {
++    if (!promptImageClass && !promptHmqImageClass) return;
++    for (Object* root : {pauseScreen, pcMenu}) {
++        if (!root || !isValidObj(root)) continue;
++        walkWidgets(root, 0, [&](Object* w, int) {
++            if ((promptImageClass && isA(w, promptImageClass)) || (promptHmqImageClass && isA(w, promptHmqImageClass))) {
++                trackPromptWidget(w, useKbm, false);
++            }
++            return true;
++        });
++    }
++}
++
++int refreshTrackedPrompts(bool useKbm) {
 +    if (!ensurePrologues()) return 0;
 +    if (pcMenu) collectPcMenuOverrides();
 +
 +    int updated = 0;
-+    if (fullObjectScan && Readable(ObjectArray, sizeof(Chunks))) {
-+        const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
-+        for (std::int32_t i = 0; i < array->count; ++i) {
-+            Object* obj = array->objects[i / 65536][i % 65536].object;
-+            if (!obj || !obj->type || !Readable(reinterpret_cast<std::uintptr_t>(obj), ImageResourceOffset + sizeof(Object*))) continue;
-+            if (promptButtonGuideClass && isA(obj, promptButtonGuideClass) && Readable(reinterpret_cast<std::uintptr_t>(obj), 0x390)) {
-+                Object* img = field(obj, 0x388);
-+                if (img && Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) {
-+                    Object* res = field(img, ImageResourceOffset);
-+                    if (res && findSlotByPsTex(res) < 0 && !isOurKbTex(res) && res->type) {
-+                        static std::vector<Object*> loggedUnknown;
-+                        if (std::find(loggedUnknown.begin(), loggedUnknown.end(), res) == loggedUnknown.end() && loggedUnknown.size() < 16) {
-+                            loggedUnknown.push_back(res);
-+                            std::fprintf(stderr, "[pc-prompts] unseen ButtonGuide tex=%s type=%s on %s\n",
-+                                         NameStr(res).c_str(), NameStr(res->type).c_str(), NameStr(obj).c_str());
-+                        }
-+                    }
-+                }
-+            }
-+            if (!((promptImageClass && isA(obj, promptImageClass)) || (promptHmqImageClass && isA(obj, promptHmqImageClass)))) continue;
-+            Object* res = field(obj, ImageResourceOffset);
-+            const int slot = findSlotByPsTex(res);
-+            if (slot >= 0) {
-+                findOrTrackWidget(obj, slot);
-+            }
-+        }
-+    }
-+
 +    for (std::size_t idx = 0; idx < swapped.size();) {
 +        if (!isValidObj(swapped[idx].widget, swapped[idx].serial)) {
 +            swapped[idx] = std::move(swapped.back());
@@ -2517,19 +2684,22 @@ index 0000000..ea0df56
 +    const ULONGLONG now = GetTickCount64();
 +    pollPadScriptForControllerInput();
 +
++    const int mode = requestedPromptMode.load(std::memory_order_acquire);
++    const bool wantedKbm = (mode == 1) ? true : (mode == 2) ? false : lastInputKbm.load(std::memory_order_acquire);
++    // New widgets get the current icons at once only while the mode is settled; a changed mode refreshes all below.
++    tickScan(wantedKbm, effectiveInitialized && wantedKbm == effectiveUseKbm);
++
 +    int foundCount = 0;
 +    for (int s = 0; s < SlotCount; ++s) if (slots[s].psTex) ++foundCount;
++    if ((foundCount < SlotCount || visualCodes.empty()) && visualsAsset && now >= nextDiscoveryTick) {
++        nextDiscoveryTick = now + 1000;
++        resolveVisualCodes();
++        foundCount = 0;
++        for (int s = 0; s < SlotCount; ++s) if (slots[s].psTex) ++foundCount;
++    }
++    if (foundCount == 0) return;
 +    const bool forced = promptForceRefresh;
 +    promptForceRefresh = false;
-+
-+    if (foundCount == 0) {
-+        if (!forced && now < nextDiscoveryTick) return;
-+        nextDiscoveryTick = now + 500;
-+        if (!discoverAssets()) return;
-+    } else if ((foundCount < SlotCount || !visualsAsset) && (forced || now >= nextDiscoveryTick)) {
-+        nextDiscoveryTick = now + 1000;
-+        discoverAssets();
-+    }
 +
 +    bool bindingsChanged = false;
 +    if (now >= nextIniCheckTick) {
@@ -2537,8 +2707,6 @@ index 0000000..ea0df56
 +        bindingsChanged = reloadBindingsIfChanged();
 +    }
 +
-+    const int mode = requestedPromptMode.load(std::memory_order_acquire);
-+    const bool wantedKbm = (mode == 1) ? true : (mode == 2) ? false : lastInputKbm.load(std::memory_order_acquire);
 +    const bool modeFlipped = !effectiveInitialized || (wantedKbm != effectiveUseKbm);
 +    const bool periodic = now >= nextScanTick;
 +
@@ -2546,7 +2714,8 @@ index 0000000..ea0df56
 +        nextScanTick = now + 150;
 +        effectiveInitialized = true;
 +        effectiveUseKbm = wantedKbm;
-+        const int touched = refreshAllPrompts(wantedKbm, true);
++        if (forced) trackMenuPrompts(wantedKbm);
++        const int touched = refreshTrackedPrompts(wantedKbm);
 +        if (modeFlipped || bindingsChanged) {
 +            std::fprintf(stderr, "[pc-prompts] active=%s (mode=%d touched=%d)%s\n",
 +                         wantedKbm ? "keyboard-mouse" : "controller", mode, touched,
@@ -2563,12 +2732,110 @@ index 0000000..ea0df56
 +
 +} // namespace
 +
++namespace {
++
++// Saros 01.000.000 ships all 12 full Wwise voice packs (ara, deu, enu, esm, fra, ita, jpn, plk,
++// por, ptb, rus, spa) and 21 UI languages inside pakchunk0-ps5.pak, but the disc master locks
++// AudioLanguages (0x94d46e0, initialized in 0x1f054fc) to English-only {0} and region-locks the
++// four TextLanguages tables (0x94d4680..0x94d46c8, initialized in 0x1f047f6). Pre-initializing
++// these static TArray<uint8> + __cxa_guard pairs before first use unlocks every bundled language
++// without modifying executable code or registering __cxa_atexit on static storage.
++struct GuestByteArray {
++    const std::uint8_t* data;
++    std::int32_t count;
++    std::int32_t capacity;
++};
++
++static constexpr std::uint8_t kBundledVoiceLanguages[] = {
++    0, 2, 3, 4, 5, 6, 7, 8, 14, 15, 17, 20,
++};
++static constexpr std::uint8_t kBundledTextLanguages[] = {
++    0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
++};
++
++bool MatchesGuestBytes(std::uintptr_t address, const std::uint8_t* expected, std::size_t length) {
++    std::array<std::uint8_t, 32> actual{};
++    if (length > actual.size()) return false;
++    SIZE_T got = 0;
++    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address),
++                             actual.data(), length, &got) &&
++           got == length && std::memcmp(actual.data(), expected, length) == 0;
++}
++
++bool WritableGuestRange(std::uintptr_t address, std::size_t length) {
++    MEMORY_BASIC_INFORMATION mbi{};
++    if (!VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return false;
++    if (mbi.State != MEM_COMMIT) return false;
++    const DWORD prot = mbi.Protect & 0xffu;
++    if (prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_WRITECOPY) return false;
++    const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
++    return address >= base && (address - base) + length <= mbi.RegionSize;
++}
++
++std::atomic<bool> languagesUnlocked{false};
++
++void TryUnlockBundledLanguages() {
++    if (languagesUnlocked.load(std::memory_order_acquire)) return;
++    if (const char* env = std::getenv("SAROS_UNLOCK_VOICES"); env && std::string_view(env) == "0") {
++        languagesUnlocked.store(true, std::memory_order_release);
++        return;
++    }
++    static constexpr std::uint8_t kAudioInitSig[16] = {
++        0x8a, 0x05, 0xee, 0xf1, 0x5c, 0x07, 0x84, 0xc0, 0x74, 0x08, 0x48, 0x8d, 0x05, 0xd3, 0xf1, 0x5c};
++    static constexpr std::uint8_t kTextInitSig[16] = {
++        0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x8a, 0x05, 0x8e, 0xfe, 0x5c, 0x07, 0x84, 0xc0, 0x74, 0x51};
++    constexpr std::uintptr_t kAudioInitAddr = 0x1f054fc;
++    constexpr std::uintptr_t kTextInitAddr = 0x1f047f6;
++    constexpr std::uintptr_t kTablesBase = 0x94d4680;
++    constexpr std::size_t kTablesSpan = 0x78;
++    if (!MatchesGuestBytes(kAudioInitAddr, kAudioInitSig, sizeof(kAudioInitSig)) ||
++        !MatchesGuestBytes(kTextInitAddr, kTextInitSig, sizeof(kTextInitSig)) ||
++        !WritableGuestRange(kTablesBase, kTablesSpan)) {
++        return;
++    }
++    if (languagesUnlocked.exchange(true, std::memory_order_acq_rel)) return;
++
++    auto initArray = [](std::uintptr_t arrayAddr, std::uintptr_t guardAddr,
++                        const std::uint8_t* items, std::int32_t count) -> bool {
++        auto* guard = reinterpret_cast<std::uint8_t*>(guardAddr);
++        if (__atomic_load_n(guard, __ATOMIC_ACQUIRE) != 0) return false;
++        const GuestByteArray value{items, count, count};
++        std::memcpy(reinterpret_cast<void*>(arrayAddr), &value, sizeof(value));
++        __atomic_store_n(guard, static_cast<std::uint8_t>(1), __ATOMIC_RELEASE);
++        return true;
++    };
++
++    const bool audioOk = initArray(0x94d46e0, 0x94d46f0, kBundledVoiceLanguages,
++                                   static_cast<std::int32_t>(std::size(kBundledVoiceLanguages)));
++    int textOk = 0;
++    for (std::uintptr_t base : {std::uintptr_t{0x94d4680}, std::uintptr_t{0x94d4698},
++                                std::uintptr_t{0x94d46b0}, std::uintptr_t{0x94d46c8}}) {
++        if (initArray(base, base + 0x10, kBundledTextLanguages,
++                      static_cast<std::int32_t>(std::size(kBundledTextLanguages)))) {
++            ++textOk;
++        }
++    }
++    if (audioOk || textOk > 0) {
++        std::fprintf(stderr, "[pc-languages] unlocked voice_tables=%d (12 voices) text_tables=%d/4 (21 languages)\n",
++                     audioOk ? 1 : 0, textOk);
++    }
++}
++
++__attribute__((constructor)) void EarlyUnlockBundledLanguages() {
++    TryUnlockBundledLanguages();
++}
++
++} // namespace
++
 +namespace GameUi {
 +void NotifyInputSource(bool keyboardMouse) {
 +    lastInputKbm.store(keyboardMouse, std::memory_order_release);
 +}
 +void TickPrompts() {
 +    Prompts::tick();
++}
++void UnlockBundledLanguages() {
++    TryUnlockBundledLanguages();
 +}
 +}
 diff --git a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
@@ -2621,6 +2888,26 @@ index 4e876ba..28c6049 100644
  }
  
  void MouseInput::UpdateCapture(bool allowed) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/Output.cpp b/src/core/libs/prx/libSceVideoOut/src/Output.cpp
+index 7350984..5a1d849 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/Output.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/Output.cpp
+@@ -15,6 +15,7 @@
+ #include <system_error>
+ 
+ #include "SceTypes.hpp"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include "prx/libSceVideoOut/include/Output.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+@@ -127,6 +128,7 @@ static void validateOpenParam(const void* param) {
+ extern "C" {
+ 
+ int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* param) try {
++    GameUi::UnlockBundledLanguages();
+     if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) return VIDEO_OUT_ERROR_INVALID_VALUE;
+     validateOpenParam(param);
+     if (userId != 255 && userId != 0) {
 diff --git a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
 index 63901ae..9ef543a 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
@@ -2951,14 +3238,25 @@ index cdce8de..43747e3 100644
  }
  }
 diff --git a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
-index 9e9c77a..e96156b 100644
+index 9e9c77a..89daf74 100644
 --- a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
 +++ b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
-@@ -36,13 +36,19 @@ inline ExecutableSignatures readSignatures(const wchar_t* path) {
+@@ -36,13 +36,32 @@ inline ExecutableSignatures readSignatures(const wchar_t* path) {
      if (!mapping) return result;
      const auto* image = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
      if (image) {
 +        constexpr DWORD canonicalWidth = 2560, canonicalHeight = 1440;
++        // The launcher may also patch one instruction of the GPU-message readback (pc_display.py
++        // GPUMSG_CLAMP_*: cmovl r13d,edx -> cmovb r13d,edx at file offset 0xA68AB8, the 0xa68aab crash
++        // containment). Hash those 4 bytes as the original instruction when they hold either form, so
++        // the patched executable verifies like the unpatched one; any other content still fails.
++        constexpr DWORD gpumsgClampOffset = 0xA68AB8;
++        static constexpr BYTE gpumsgClampOld[4] = {0x44, 0x0f, 0x4c, 0xea};
++        static constexpr BYTE gpumsgClampNew[4] = {0x44, 0x0f, 0x42, 0xea};
++        static_assert(gpumsgClampOffset + 4 <= signatureFileOffsets[0] + 3);
++        const BYTE* clamp = image + gpumsgClampOffset;
++        const BYTE* clampHashed =
++            std::memcmp(clamp, gpumsgClampNew, 4) == 0 ? gpumsgClampOld : clamp;
          HCRYPTPROV provider{};
          HCRYPTHASH hash{};
          std::array<unsigned char, 32> digest{};
@@ -2966,8 +3264,10 @@ index 9e9c77a..e96156b 100644
          if (CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
              CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
 -            CryptHashData(hash, image, static_cast<DWORD>(size.QuadPart), 0) &&
++            CryptHashData(hash, image, gpumsgClampOffset, 0) &&
++            CryptHashData(hash, clampHashed, 4, 0) &&
 +            // The private conversion may replace just these two display dimensions.
-+            CryptHashData(hash, image, signatureFileOffsets[0] + 3, 0) &&
++            CryptHashData(hash, image + gpumsgClampOffset + 4, signatureFileOffsets[0] + 3 - gpumsgClampOffset - 4, 0) &&
 +            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalWidth), 4, 0) &&
 +            CryptHashData(hash, image + signatureFileOffsets[0] + 7, signatureFileOffsets[1] - signatureFileOffsets[0] - 4, 0) &&
 +            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalHeight), 4, 0) &&

@@ -1,0 +1,2791 @@
+diff --git a/core/kyty/graphics/host_gpu/graphicContext.h b/core/kyty/graphics/host_gpu/graphicContext.h
+index e468c6b..84b269c 100644
+--- a/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -29,7 +29,13 @@ struct GraphicContext {
+ 	VmaAllocator                       allocator                             = nullptr;
+ 	bool                               memory_budget_ext_enabled             = false;
+ 	bool                               external_memory_host_enabled          = false;
++	vk::DeviceSize                     host_pointer_alignment                = 4096;
++	vk::DriverId                       driver_id                             = {};
+ 	bool                               compute_subgroup_size_control_enabled = false;
++	bool                               mesh_subgroup_size_control_enabled    = false;
++	bool                               fragment_subgroup_size_control_enabled = false;
++	vk::ShaderStageFlags               subgroup_size_control_stages          = {};
++	vk::SubgroupFeatureFlags           subgroup_supported_operations         = {};
+ 	bool                               shader_image_int64_atomics_enabled    = false;
+ 	bool                               attachment_feedback_loop_enabled      = false;
+ 	bool                               provoking_vertex_last_enabled         = false;
+@@ -55,12 +61,15 @@ struct GraphicContext {
+ 	bool                                      workgroup_explicit_layout_8bit        = false;
+ 	bool                                      workgroup_explicit_layout_16bit       = false;
+ 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
++	bool                                      amd_shader_info_enabled               = false;
++	PFN_vkGetShaderInfoAMD                    fn_get_shader_info                    = nullptr;
+ 	uint32_t                           subgroup_size                         = 0;
+ 	uint32_t                           min_subgroup_size                     = 0;
+ 	uint32_t                           max_subgroup_size                     = 0;
+ 	uint32_t                           max_push_descriptors                  = 0;
+ 	uint32_t                           device_clock_period_ps                = 0;
+ 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
++	vk::DescriptorSetLayout            ray_query_layout                      = nullptr;
+ 	Common::Mutex                      queue_mutex;
+ 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
+ 	vk::Queue                          queue        = nullptr;
+@@ -111,6 +120,26 @@ struct GraphicContext {
+ 		return subgroup_size == 64u || compute_subgroup_size_control_enabled;
+ 	}
+ 
++	[[nodiscard]] uint32_t ComputeHostSubgroupSize() const noexcept {
++		return SupportsComputeWave64() ? 64u : subgroup_size;
++	}
++
++	[[nodiscard]] uint32_t MeshHostSubgroupSize(uint32_t wave_size) const noexcept {
++		if (mesh_subgroup_size_control_enabled && wave_size >= min_subgroup_size &&
++		    wave_size <= max_subgroup_size) {
++			return wave_size;
++		}
++		return subgroup_size;
++	}
++
++	[[nodiscard]] uint32_t StageSubgroupSize(vk::ShaderStageFlagBits stage, uint32_t wave_size) const noexcept {
++		if ((subgroup_size_control_stages & stage) && wave_size >= min_subgroup_size &&
++		    wave_size <= max_subgroup_size) {
++			return wave_size;
++		}
++		return 0u;
++	}
++
+ 	[[nodiscard]] vk::DeviceSize StorageMinAlignment() const {
+ 		const auto alignment = physical_device_properties.limits.minStorageBufferOffsetAlignment;
+ 		return alignment != 0 ? alignment : 1;
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 0d52603..4f84ea0 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -264,16 +264,40 @@ HostChunk::~HostChunk() {
+ }
+ 
+ void HostChunk::Import() noexcept {
+-	constexpr uint64_t HostPage = 4096;
+-	constexpr auto     Kind     = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
++	const uint64_t     host_align = std::max<uint64_t>(4096u, graphics->host_pointer_alignment);
++	constexpr auto     Kind       = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+ 	vk::MemoryHostPointerPropertiesEXT host_properties {};
+ 	if (!graphics->external_memory_host_enabled || host == nullptr || size == 0 ||
+-	    (reinterpret_cast<uintptr_t>(host) | size) % HostPage != 0 ||
++	    (reinterpret_cast<uintptr_t>(host) | size) % host_align != 0 ||
+ 	    graphics->device.getMemoryHostPointerPropertiesEXT(Kind, host, &host_properties) != vk::Result::eSuccess ||
+ 	    host_properties.memoryTypeBits == 0) {
+ 		state.store(Failed, std::memory_order_release);
+ 		return;
+ 	}
++	const uint32_t chosen_type = static_cast<uint32_t>(std::countr_zero(host_properties.memoryTypeBits));
++	if (graphics->memory_budget_ext_enabled) {
++		const auto heap = graphics->physical_device_memory_properties.memoryTypes[chosen_type].heapIndex;
++		vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
++		vk::PhysicalDeviceMemoryProperties2         mem_props {.pNext = &budgets};
++		graphics->physical_device.getMemoryProperties2(&mem_props);
++		const uint64_t budget = budgets.heapBudget[heap];
++		if (budget != 0) {
++			constexpr uint64_t MinMargin = uint64_t {64} << 20u;
++			const uint64_t     margin    = std::max(MinMargin, budget / 8u);
++			const uint64_t     limit     = budget > margin ? budget - margin : 0u;
++			const uint64_t     usage     = budgets.heapUsage[heap];
++			if (usage > limit || size > limit - usage) {
++				static std::atomic<bool> logged {false};
++				if (!logged.exchange(true, std::memory_order_relaxed)) {
++					Log::WriteToConsoleAndLog(fmt::format(
++					    "[alias-import] memory heap {} uses {} of a {} byte budget; host imports past {} bytes are refused\n",
++					    heap, usage, budget, limit));
++				}
++				state.store(Failed, std::memory_order_release);
++				return;
++			}
++		}
++	}
+ 	vk::ImportMemoryHostPointerInfoEXT import_info {};
+ 	import_info.handleType   = Kind;
+ 	import_info.pHostPointer = host;
+@@ -283,7 +307,7 @@ void HostChunk::Import() noexcept {
+ 	vk::MemoryAllocateInfo allocate_info {};
+ 	allocate_info.pNext           = &flags_info;
+ 	allocate_info.allocationSize  = size;
+-	allocate_info.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(host_properties.memoryTypeBits));
++	allocate_info.memoryTypeIndex = chosen_type;
+ 	const auto touched = std::chrono::steady_clock::now();
+ #if defined(_WIN32)
+ 	// The driver pins the pages of the range while it holds what every queue submission needs. The range is a second
+@@ -343,7 +367,12 @@ void HostChunk::Import() noexcept {
+ 		// The driver also walks the range with VirtualQuery, under the same lock, and one query runs on to the end of
+ 		// the pages that share a state and protection: up to several GiB of the view past the range, at about 13 ms a
+ 		// GiB of pages this process has touched (a 1 MiB import took up to 90 ms). The walk ends at the stop.
+-		const HostWalkStop stop(host + size);
++		// Only enabled by default on NVIDIA (0x10de), where this VirtualQuery walk happens; set KYTY_IMPORT_WALK_STOP=1 to force.
++		static const char* const walk_stop_env = std::getenv("KYTY_IMPORT_WALK_STOP");
++		const bool               use_walk_stop =
++		    walk_stop_env != nullptr ? walk_stop_env[0] != '0'
++		                             : graphics->physical_device_properties.vendorID == 0x10deu;
++		const HostWalkStop stop(use_walk_stop ? host + size : nullptr);
+ 		stopped = stop.Held();
+ 		if (stop_test && stopped) {
+ 			writer = std::thread([page = host + size] {
+@@ -377,7 +406,8 @@ void HostChunk::Import() noexcept {
+ 		state.store(Failed, std::memory_order_release);
+ 		return;
+ 	}
+-	memory = imported;
++	memory            = imported;
++	memory_type_index = chosen_type;
+ 	state.store(Ready, std::memory_order_release);
+ }
+ 
+@@ -405,6 +435,7 @@ vk::Buffer Buffer::CreateInChunk(GraphicContext& graphics, const HostChunk& chun
+ 	const auto offset       = static_cast<uint64_t>(host - chunk.host);
+ 	const auto requirements = graphics.device.getBufferMemoryRequirements(buffer);
+ 	if (requirements.size > size || (requirements.alignment != 0 && offset % requirements.alignment != 0) ||
++	    (requirements.memoryTypeBits & (1u << chunk.memory_type_index)) == 0 ||
+ 	    graphics.device.bindBufferMemory(buffer, chunk.memory, offset) != vk::Result::eSuccess) {
+ 		graphics.device.destroyBuffer(buffer);
+ 		return nullptr;
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h b/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+index cd07f7e..2ed5b51 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -127,7 +127,8 @@ public:
+ 	uint64_t         guest_begin;
+ 	uint64_t         size;
+ 	uint8_t*         host;
+-	vk::DeviceMemory memory = nullptr;
++	vk::DeviceMemory memory            = nullptr;
++	uint32_t         memory_type_index = 0;
+ 	std::atomic<int> state {Pending};
+ 	bool             retired = false;
+ };
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 294a788..45ed58c 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -3926,6 +3926,13 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc)
+ 	return image.FindView(desc.view_info);
+ }
+ 
++vk::ImageView TextureCache::FindImageView(ImageId id, const ImageViewInfo& view_info) {
++	std::scoped_lock lock {m_lock};
++	auto&            image = m_slot_images[id];
++	TouchImage(image);
++	return image.FindView(view_info);
++}
++
+ static bool FastImageClearEnabled() {
+ 	static const bool enabled = [] {
+ 		const char* value = std::getenv("KYTY_FAST_IMAGE_CLEAR");
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 1ca3214..7da679f 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -88,6 +88,7 @@ public:
+ 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
+ 	                                           vk::ImageAspectFlags aspects);
+ 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
++	[[nodiscard]] vk::ImageView FindImageView(ImageId id, const ImageViewInfo& view_info);
+ 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
+ 	                                            ImageId* stencil, vk::Extent2D render_extent,
+ 	                                            uint32_t render_layers, bool skip_depth_refresh,
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+index 3646294..7506506 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+@@ -69,9 +69,22 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout
+ DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
+     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
+ 	CreateDescriptorPool(DescriptorPoolSizes);
++	if (m_graphics.ray_query_enabled && m_graphics.driver_id == vk::DriverId::eAmdProprietary) {
++		const vk::DescriptorSetLayoutBinding binding {
++		    0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eAll, nullptr};
++		vk::DescriptorSetLayoutCreateInfo layout_info {};
++		layout_info.bindingCount = 1;
++		layout_info.pBindings    = &binding;
++		EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.ray_query_layout) !=
++		        vk::Result::eSuccess);
++	}
+ }
+ 
+ DescriptorHeap::~DescriptorHeap() {
++	if (m_graphics.ray_query_layout) {
++		m_graphics.device.destroyDescriptorSetLayout(m_graphics.ray_query_layout, nullptr);
++		m_graphics.ray_query_layout = nullptr;
++	}
+ 	m_graphics.device.destroyDescriptorPool(m_current_pool.pool, nullptr);
+ 	for (const auto pool: m_persistent_pools) {
+ 		m_graphics.device.destroyDescriptorPool(pool, nullptr);
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 5dc55e4..13b5585 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -377,22 +377,23 @@ struct AheadGuestWrites {
+ 	};
+ 	static constexpr size_t   FilterBits = 12;
+ 	static constexpr uint64_t PageShift  = 12;
+-	std::deque<Write>                              writes;
+-	std::array<uint16_t, size_t {1} << FilterBits> filter {};
++	std::deque<Write>                                           writes;
++	std::unique_ptr<std::array<uint16_t, size_t {1} << FilterBits>> filter;
+ 
+ 	static size_t Slot(uint64_t page) {
+ 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
+ 	}
+ 	void Count(const Write& write, int delta) {
++		if (!filter) filter = std::make_unique<std::array<uint16_t, size_t {1} << FilterBits>>();
+ 		for (auto page = write.address >> PageShift; page <= (write.End() - 1) >> PageShift; page++) {
+-			auto& count = filter[Slot(page)];
++			auto& count = (*filter)[Slot(page)];
+ 			count       = static_cast<uint16_t>(count + delta);
+ 		}
+ 	}
+ 	[[nodiscard]] bool MayTouch(uint64_t address, uint64_t size) const {
+-		if (writes.empty() || size == 0) return false;
++		if (writes.empty() || size == 0 || !filter) return false;
+ 		for (auto page = address >> PageShift; page <= (address + size - 1) >> PageShift; page++) {
+-			if (filter[Slot(page)] != 0) return true;
++			if ((*filter)[Slot(page)] != 0) return true;
+ 		}
+ 		return false;
+ 	}
+@@ -721,16 +722,33 @@ bool LoopFuelAllShadersEnabled() {
+ }
+ 
+ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
+-	return {.maintenance8           = graphics.maintenance8_enabled,
+-	        .native_float_min_max   = graphics.physical_device_properties.vendorID == 0x1002u,
+-	        .device_clock_period_ps = graphics.device_clock_period_ps,
+-	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
+-	        .r8_srgb_views          = graphics.r8_srgb_views,
+-	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
+-	        .relaxed_float          = RelaxedFloatOptEnabled(),
+-	        .wave_split             = WaveSplitOptEnabled(),
+-	        .ray_query              = graphics.ray_query_enabled,
+-	        .lds_lane_sync          = LdsLaneSyncEnabled()};
++	const uint32_t vendor     = graphics.physical_device_properties.vendorID;
++	const bool     non_nvidia = vendor != 0x10deu;
++	const bool     amd        = vendor == 0x1002u;
++	return {.maintenance8             = graphics.maintenance8_enabled,
++	        .native_float_min_max     = amd,
++	        .device_clock_period_ps   = graphics.device_clock_period_ps,
++	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
++	        .r8_srgb_views            = graphics.r8_srgb_views,
++	        .r8g8_srgb_views          = graphics.r8g8_srgb_views,
++	        .relaxed_float            = RelaxedFloatOptEnabled(),
++	        .wave_split               = WaveSplitOptEnabled(),
++	        .ray_query                = graphics.ray_query_enabled,
++	        .lds_lane_sync            = LdsLaneSyncEnabled(),
++	        .mesh_per_primitive_block = non_nvidia,
++	        .mesh_lds_padding         = graphics.amd_shader_info_enabled,
++	        .mesh_layer_window        = graphics.mesh_shader_enabled &&
++	                                    graphics.mesh_shader_properties.maxMeshOutputLayers != 0u &&
++	                                    graphics.mesh_shader_properties.maxMeshOutputLayers < 256u,
++	        .no_atomic_memory_barrier = non_nvidia,
++	        .fix_pack_half_overflow   = amd,
++	        .dpp_bitfield_insert      = non_nvidia,
++	        .waterfall_image_query    = non_nvidia,
++	        .pixel_wqm_active_lanes   = non_nvidia,
++	        .subgroup_ballot          = static_cast<bool>(graphics.subgroup_supported_operations &
++	                                                      vk::SubgroupFeatureFlagBits::eBallot),
++	        .subgroup_quad            = static_cast<bool>(graphics.subgroup_supported_operations &
++	                                                      vk::SubgroupFeatureFlagBits::eQuad)};
+ }
+ 
+ std::filesystem::path ShaderStorePath() {
+@@ -1414,7 +1432,8 @@ ShaderModule PipelineCache::BuildModule(const ProgramKey&
+ 	           options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
+ 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
+ 	} else if (key.stage == ShaderType::Mesh) {
+-		module.mesh_task = options.input_info.vertex->indirect_draw;
++		module.mesh_task         = options.input_info.vertex->indirect_draw;
++		module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(result.spirv);
+ 	} else if (key.stage == ShaderType::Compute) {
+ 		module.guest_traversal = RayTracing::NativeTraversals() && !options.native_ray_tracing;
+ 	}
+@@ -2064,6 +2083,9 @@ PipelineCache::~PipelineCache() {
+ 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
+ 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
+ 	}
++#if defined(ANYPS5_KYTY)
++	m_libraries.reset();
++#endif
+ 	for (const auto& program: m_program_cache | std::views::values) {
+ 		for (const auto& module: program.modules) {
+ 			DestroyModule(module);
+@@ -2076,9 +2098,6 @@ PipelineCache::~PipelineCache() {
+ 			}
+ 		}
+ 	}
+-#if defined(ANYPS5_KYTY)
+-	m_libraries.reset();
+-#endif
+ 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+ }
+ 
+@@ -2525,7 +2544,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
+ 	if (mesh_active) {
+ 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
+ 		auto& mesh              = vertex_info[0].mesh;
+-		mesh.host_subgroup_size = m_graphics.subgroup_size;
++		mesh.host_subgroup_size = m_graphics.MeshHostSubgroupSize(mesh.wave_size);
+ 		const auto& limits      = m_graphics.mesh_shader_properties;
+ 		const auto  logical_threads =
+ 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
+@@ -3173,8 +3192,8 @@ void PipelineCache::StopWorkers() {
+ 
+ #if defined(ANYPS5_KYTY)
+ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
+-	thread_local std::vector<uint32_t>       words;
+-	thread_local std::array<uint64_t, 4096> seen {};
++	thread_local std::vector<uint32_t>                     words;
++	thread_local std::unique_ptr<std::array<uint64_t, 4096>> seen;
+ 	uint64_t hash = XXH3_64bits_withSeed(&job->params, sizeof(job->params), job->push_data_cursor);
+ 	BuildStageStaticKey(job->pixel_info, words);
+ 	hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->pixel_params.hash);
+@@ -3183,7 +3202,8 @@ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
+ 		hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->vertex_params[i].hash);
+ 	}
+ 	hash |= 1u;
+-	auto& entry = seen[hash & (seen.size() - 1u)];
++	if (!seen) seen = std::make_unique<std::array<uint64_t, 4096>>();
++	auto& entry = (*seen)[hash & (seen->size() - 1u)];
+ 	if (entry == hash) {
+ 		return;
+ 	}
+@@ -3779,7 +3799,7 @@ void PipelineCache::RunTableJob(CompileJob& job, InputInfo& input_info) {
+ PipelineCache::TableProgram PipelineCache::GetComputeProgramTable(
+     const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info,
+     const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ 	const auto params             = PrepareProgram(regs, input_info);
+ 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
+ 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+@@ -3811,7 +3831,7 @@ PipelineCache::TableProgram PipelineCache::GetPixelProgramTable(
+ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
+                                                      ShaderComputeInputInfo&      input_info,
+                                                      bool                         guest_traversal) {
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ #if defined(ANYPS5_KYTY)
+ 	ShaderParams params;
+ 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::GetComputeProgram", 0, regs.cs_regs.data_addr,
+@@ -3835,7 +3855,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
+ const ShaderModule* PipelineCache::GetComputeProgramQueued(const HW::ComputeShaderInfo& regs,
+                                                            ShaderComputeInputInfo& input_info, size_t min_code_words,
+                                                            bool& queued) {
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ #if defined(ANYPS5_KYTY)
+ 	ShaderParams params;
+ 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared",
+@@ -3873,7 +3893,7 @@ PipelineCache::QueueOnly::~QueueOnly() {
+ 
+ const ShaderModule* PipelineCache::GetGuestComputeProgramQueued(const HW::ComputeShaderInfo& regs,
+                                                                 ShaderComputeInputInfo& input_info, bool& queued) {
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ #if defined(ANYPS5_KYTY)
+ 	ShaderParams params;
+ 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared",
+@@ -3983,7 +4003,7 @@ void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
+ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
+                                                           ShaderComputeInputInfo&      input_info,
+                                                           ProgramResolution&           ahead) {
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ #if defined(ANYPS5_KYTY)
+ 	ShaderParams params;
+ 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::GetComputeProgramAhead", 0, regs.cs_regs.data_addr,
+@@ -4141,7 +4161,7 @@ uint8_t PipelineCache::InspectUnresolvedComputeWrites(
+ 	}
+ 	ShaderComputeInputInfo input_info {};
+ 	input_info.async_compute      = async_compute;
+-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ 	if (args_addr != 0) {
+ 		if ((mode & (1u << 5u)) != 0) {
+ 			input_info.dispatch_thread_dimensions = true;
+@@ -4597,7 +4617,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+                                                             const DrawRenderState& state,
+                                                             const DrawTargets&     targets,
+                                                             bool                   allow_async,
+-                                                            bool                   native_bindings) {
++                                                            bool                   native_bindings,
++                                                            MeshLayerWindow        layer_window) {
+ 	const auto* colors        = targets.colors;
+ 	const auto& depth         = targets.depth;
+ 	const auto  vertex_info   = state.VertexStages();
+@@ -4753,6 +4774,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
+ 		static_params.patch_control_points = 3;
+ 	}
++	if (mesh && layer_window.count != 0u) {
++		static_params.mesh_layer_base  = layer_window.base;
++		static_params.mesh_layer_count = layer_window.count;
++	}
+ 
+ 	if (!mesh) {
+ 		EXIT_IF(vs_input_info.buffers_num < 0 ||
+@@ -5174,9 +5199,10 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
+ 	Seen seen {};
+ 	seen.stage_ids = key.stage_ids;
+ 	seen.params    = params;
+-	thread_local std::array<uint64_t, 4096> prepared {};
++	thread_local std::unique_ptr<std::array<uint64_t, 4096>> prepared;
++	if (!prepared) prepared = std::make_unique<std::array<uint64_t, 4096>>();
+ 	const auto hash  = XXH3_64bits(&seen, sizeof(seen)) | 1u;
+-	auto&      entry = prepared[hash & (prepared.size() - 1u)];
++	auto&      entry = (*prepared)[hash & (prepared->size() - 1u)];
+ 	if (entry == hash) {
+ 		return;
+ 	}
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index f8f9ebe..c891157 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -244,6 +244,8 @@ struct PipelineStaticParameters {
+ #if defined(ANYPS5_KYTY)
+ 	uint32_t                   merged_hull                                        = 0;
+ #endif
++	uint32_t                   mesh_layer_base                                    = 0;
++	uint32_t                   mesh_layer_count                                   = 0;
+ };
+ 
+ struct PipelineRenderingState {
+@@ -312,8 +314,9 @@ struct ShaderModule {
+ 	std::vector<uint32_t>                        function_code;
+ 	std::vector<vk::Format>                      vertex_formats;
+ 	std::vector<RectListParameter>               rect_parameters;
+-	bool                                         mesh_task = false;
+-	uint32_t                                     spirv_words = 0;
++	bool                                         mesh_task         = false;
++	uint32_t                                     mesh_shared_bytes = 0;
++	uint32_t                                     spirv_words       = 0;
+ 	std::shared_ptr<const ShaderModule>          plain;
+ 	// The native visibility pair's module (nativeVisPair.h); a pipeline takes it only with the other half.
+ 	std::shared_ptr<const ShaderModule>          paired;
+@@ -335,8 +338,18 @@ struct ShaderModule {
+ // Puts both paired modules in place when the mesh stage and the pixel stage each have one; otherwise leaves stages.
+ void UsePairedStages(std::array<const ShaderModule*, 4>& stages);
+ 
+-[[nodiscard]] bool SmallColorTargetDraw(const HW::Context& context);
+-[[nodiscard]] bool RecordsNoMipStats(const ShaderStageRuntime& stage);
++[[nodiscard]] bool     SmallColorTargetDraw(const HW::Context& context);
++[[nodiscard]] bool     RecordsNoMipStats(const ShaderStageRuntime& stage);
++[[nodiscard]] uint32_t MeshLdsWgpPadDwords(size_t lds_usage_bytes, size_t cu_lds_bytes,
++                                           size_t max_pad_bytes);
++[[nodiscard]] uint32_t QueryMeshLdsWgpPadDwords(const GraphicContext& graphics, vk::Pipeline pipeline,
++                                                const ShaderModule& mesh_module,
++                                                uint32_t            existing_pad_dwords = 0);
++
++struct MeshLayerWindow {
++	uint32_t base  = 0;
++	uint32_t count = 0;
++};
+ 
+ struct DrawTargets {
+ 	RenderDepthInfo depth;
+@@ -411,6 +424,7 @@ public:
+ 		vk::ShaderStageFlags    push_stages;
+ 		bool                    uses_push_descriptors = false;
+ 		bool                    uses_image_heap       = false;
++		bool                    uses_ray_query        = false;
+ 		bool                    use_noted             = false;
+ 		bool                    native_bindings       = false;
+ 	};
+@@ -466,7 +480,7 @@ public:
+ 
+ 	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+ 	                              const DrawTargets& targets, bool allow_async = false,
+-	                              bool native_bindings = false);
++	                              bool native_bindings = false, MeshLayerWindow layer_window = {});
+ #if defined(ANYPS5_KYTY)
+ 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
+ 	void SetRenderContext(RenderContext* context) { m_render = context; }
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
+index f81faa6..bc980ce 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
+@@ -68,15 +68,26 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
+ 			Append(result, params.depth_clip_enable);
+ 			Append(result, params.patch_control_points);
+ 			Append(result, params.merged_hull);
++			Append(result, params.mesh_layer_base);
++			Append(result, params.mesh_layer_count);
+ 			Append(result, params.provoking_vtx_last);
+ 			Append(result, params.polygon_mode);
+ 			break;
+-		case PipelineLibraryPart::FragmentShader:
++		case PipelineLibraryPart::FragmentShader: {
+ 			result = LayoutKey(key, native);
+ 			Append(result, params.samples);
+ 			Append(result, params.sample_shading_enable);
+ 			Append(result, params.alpha_to_coverage_enable);
++			const bool reads_layer =
++			    stages[3] != nullptr &&
++			    std::ranges::any_of(stages[3]->info.info.inputs, [](const auto& input) {
++				    return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
++			    });
++			const uint32_t fragment_layer_base =
++			    params.mesh_layer_count != 0u && reads_layer ? params.mesh_layer_base : 0u;
++			Append(result, fragment_layer_base);
+ 			break;
++		}
+ 		case PipelineLibraryPart::FragmentOutput:
+ 			Append(result, key.rendering);
+ 			Append(result, params);
+@@ -137,14 +148,15 @@ void PlaceBackgroundCompileThread(bool low_priority) {
+ struct PipelineLibraries::Library {
+ 	enum class State : uint8_t { Queued, Building, Ready, Failed };
+ 
+-	PipelineLibraryPart part = PipelineLibraryPart::VertexInput;
+-	GraphicsPipelineKey key {};
+-	Stages              stages {};
+-	bool                native = false;
+-	vk::PipelineLayout  layout = nullptr;
+-	State               state  = State::Queued;
+-	bool                ahead  = false;
+-	vk::Pipeline        handle = nullptr;
++	PipelineLibraryPart             part = PipelineLibraryPart::VertexInput;
++	GraphicsPipelineKey             key {};
++	Stages                          stages {};
++	bool                            native = false;
++	vk::PipelineLayout              layout = nullptr;
++	State                           state  = State::Queued;
++	bool                            ahead  = false;
++	vk::Pipeline                    handle = nullptr;
++	std::array<vk::ShaderModule, 3> owned_modules {};
+ };
+ 
+ PipelineLibraries::PipelineLibraries(GraphicContext& graphics, vk::PipelineCache driver_cache,
+@@ -170,6 +182,9 @@ PipelineLibraries::~PipelineLibraries() {
+ 	for (auto& part: m_parts) {
+ 		for (const auto& library: part | std::views::values) {
+ 			m_graphics.device.destroyPipeline(library->handle, nullptr);
++			for (const auto module: library->owned_modules) {
++				m_graphics.device.destroyShaderModule(module, nullptr);
++			}
+ 		}
+ 	}
+ 	for (const auto& layout: m_layouts | std::views::values) {
+@@ -251,15 +266,16 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
+ 
+ void PipelineLibraries::Build(const std::shared_ptr<Library>& library) {
+ 	const auto started = std::chrono::steady_clock::now();
+-	const auto handle  = CreateGraphicsPipelineLibrary(m_graphics, library->layout, library->native, library->key,
+-	                                                   library->stages, library->part);
++	const auto built   = CreateGraphicsPipelineLibrary(m_graphics, library->layout, library->native, library->key,
++	                                                   library->stages, library->part, m_driver_cache);
+ 	const auto index   = static_cast<uint32_t>(library->part);
+ 	m_build_ns[index].fetch_add(Elapsed(started), std::memory_order_relaxed);
+ 	m_built[index].fetch_add(1, std::memory_order_relaxed);
+ 	{
+ 		std::lock_guard lock(m_mutex);
+-		library->handle = handle;
+-		library->state  = handle ? Library::State::Ready : Library::State::Failed;
++		library->handle        = built.pipeline;
++		library->owned_modules = built.owned_modules;
++		library->state         = built.pipeline ? Library::State::Ready : Library::State::Failed;
+ 	}
+ 	m_done.notify_all();
+ }
+@@ -365,8 +381,13 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
+ 		return false;
+ 	}
+ 	const auto started = std::chrono::steady_clock::now();
+-	pipeline.pipeline  = LinkGraphicsPipeline(m_graphics, pipeline.pipeline_layout, linked);
++	pipeline.pipeline  = LinkGraphicsPipeline(m_graphics, pipeline.pipeline_layout, linked, m_driver_cache);
+ 	m_link_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
++	if (mesh && stages[3] != nullptr && pipeline.pipeline &&
++	    QueryMeshLdsWgpPadDwords(m_graphics, pipeline.pipeline, *stages[0]) != 0) {
++		m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
++		pipeline.pipeline = nullptr;
++	}
+ 	if (!pipeline.pipeline) {
+ 		m_failed.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
+index 27e7dc8..ac9d928 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
+@@ -40,12 +40,19 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
+                                        const std::array<const ShaderModule*, 4>& stages,
+                                        vk::PipelineCache cache, vk::PipelineCreateFlags flags,
+                                        vk::Pipeline& out);
+-vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
+-                                           bool native_bindings, const GraphicsPipelineKey& key,
+-                                           const std::array<const ShaderModule*, 4>& stages,
+-                                           PipelineLibraryPart                         part);
++struct BuiltGraphicsPipelineLibrary {
++	vk::Pipeline                    pipeline = nullptr;
++	std::array<vk::ShaderModule, 3> owned_modules {};
++};
++
++BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
++                                                           bool native_bindings, const GraphicsPipelineKey& key,
++                                                           const std::array<const ShaderModule*, 4>& stages,
++                                                           PipelineLibraryPart                       part,
++                                                           vk::PipelineCache                         driver_cache = nullptr);
+ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
+-                                  std::span<const vk::Pipeline> libraries);
++                                  std::span<const vk::Pipeline> libraries,
++                                  vk::PipelineCache             driver_cache = nullptr);
+ 
+ void PlaceBackgroundCompileThread(bool low_priority);
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+index 866d5d4..a5cd68e 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+@@ -77,9 +77,9 @@ static_assert(sizeof(ShaderComputeInputInfo) == 104, "name the new field");
+ static_assert(sizeof(PipelineRenderingState) == 44, "name the new field");
+ static_assert(sizeof(PipelineVertexInputState) == 322, "name the new field");
+ #if defined(ANYPS5_KYTY)
+-static_assert(sizeof(PipelineStaticParameters) == 122, "name the new field");
++static_assert(sizeof(PipelineStaticParameters) == 130, "name the new field");
+ #else
+-static_assert(sizeof(PipelineStaticParameters) == 118, "name the new field");
++static_assert(sizeof(PipelineStaticParameters) == 126, "name the new field");
+ #endif
+ 
+ std::string_view TrimPrefix(std::string_view name, std::string_view prefix) {
+@@ -842,10 +842,10 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
+ 	    pipeline.key.vertex_input;
+ #if defined(ANYPS5_KYTY)
+ 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
+-	                              s16, s17, s18, s19, s20] = pipeline.key.static_params;
++	                              s16, s17, s18, s19, s20, s21, s22] = pipeline.key.static_params;
+ #else
+ 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
+-	                              s16, s17, s18, s19] = pipeline.key.static_params;
++	                              s16, s17, s18, s19, s20, s21] = pipeline.key.static_params;
+ #endif
+ 	std::string text                                  = "P";
+ 	TextWriter  w(text);
+@@ -909,10 +909,14 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
+ 	w.Flag("mhull", merged_hull);
+ #endif
+ 	if (s.topology != PipelineStaticParameters {}.topology) w.Value("topo", VkName(s.topology));
+-	uint32_t control_points = s.patch_control_points;
+-	uint32_t samples        = s.samples;
++	uint32_t control_points   = s.patch_control_points;
++	uint32_t samples          = s.samples;
++	uint32_t mesh_layer_base  = s.mesh_layer_base;
++	uint32_t mesh_layer_count = s.mesh_layer_count;
+ 	w.Dec("pcp", control_points, 0u);
+ 	w.Dec("ms", samples, 1u);
++	w.Dec("mlb", mesh_layer_base, 0u);
++	w.Dec("mlc", mesh_layer_count, 0u);
+ 	if (s.polygon_mode != vk::PolygonMode::eFill) w.Value("poly", VkName(s.polygon_mode));
+ 	const auto& input = pipeline.key.vertex_input;
+ 	if (input.binding_count > 0) {
+@@ -1018,12 +1022,18 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
+ 		r.ok       = r.ok && ParseVk(*text, topology);
+ 		s.topology = topology;
+ 	}
+-	uint32_t control_points = 0;
+-	uint32_t samples        = 1;
++	uint32_t control_points   = 0;
++	uint32_t samples          = 1;
++	uint32_t mesh_layer_base  = 0;
++	uint32_t mesh_layer_count = 0;
+ 	r.Dec("pcp", control_points, 0u);
+ 	r.Dec("ms", samples, 1u);
++	r.Dec("mlb", mesh_layer_base, 0u);
++	r.Dec("mlc", mesh_layer_count, 0u);
+ 	s.patch_control_points = control_points;
+ 	s.samples              = samples;
++	s.mesh_layer_base      = mesh_layer_base;
++	s.mesh_layer_count     = mesh_layer_count;
+ 	if (const auto text = r.Find("poly")) {
+ 		vk::PolygonMode mode {};
+ 		r.ok           = r.ok && ParseVk(*text, mode);
+@@ -1109,6 +1119,10 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
+ 		                   merged != 0 ? "split" : "merged");
+ 	}
+ #endif
++	if ((s.mesh_layer_base != 0u || s.mesh_layer_count != 0u) && (!mesh || s.mesh_layer_count == 0u)) {
++		return fmt::format("mesh layer window {}+{} on a {} pipeline", s.mesh_layer_base,
++		                   s.mesh_layer_count, StageName(stages[0]));
++	}
+ 	return {};
+ }
+ 
+@@ -1706,11 +1720,11 @@ void PipelineCache::DecideRuntimeStrides(std::span<PipelineManifest*> manifests)
+ void PipelineCache::SetHostInput(ManifestModule& module) const {
+ 	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+ 	if (auto* compute = std::get_if<ShaderComputeInputInfo>(&module.input)) {
+-		compute->host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
++		compute->host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+ 		compute->lds_storage = compute->lds_size_dwords * 4u > limits.maxComputeSharedMemorySize;
+ 	} else if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
+ 		if (module.stage == ShaderType::Mesh) {
+-			vertex->mesh.host_subgroup_size = m_graphics.subgroup_size;
++			vertex->mesh.host_subgroup_size = m_graphics.MeshHostSubgroupSize(vertex->mesh.wave_size);
+ 		}
+ 		if (vertex->clip_space.enabled) {
+ 			vertex->clip_space.half_extent[0] =
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
+index a9e7d98..004bb85 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
+@@ -7,6 +7,7 @@
+ #include "common/stringUtils.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/shader/recompiler/ShaderRecompiler.h"
++#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+ #include "graphics/shader/recompiler/ir/Serialize.h"
+ 
+ #include <algorithm>
+@@ -114,7 +115,9 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
+ 	}
+ 	Writer header;
+ 	IoAll(header, stamp, SpirvProfile(graphics),
+-	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
++	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize,
++	      graphics.subgroup_size, graphics.ComputeHostSubgroupSize(),
++	      graphics.mesh_subgroup_size_control_enabled);
+ 	return std::move(header.bytes);
+ }
+ 
+@@ -126,12 +129,14 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
+ template <class S, class Module> void IoModule(S& io, Module& stage) {
+ #if defined(ANYPS5_KYTY)
+ 	auto& [id, handle, info, specialization, function_code, vertex_formats, rect_parameters,
+-	       mesh_task, spirv_words, plain, paired, guest_traversal, plan, pipeline_requested] = stage;
++	       mesh_task, mesh_shared_bytes, spirv_words, plain, paired, guest_traversal, plan,
++	       pipeline_requested] = stage;
+ 	(void)pipeline_requested;
+ #else
+ 	auto& [id, handle, info, specialization, function_code, vertex_formats, rect_parameters,
+-	       mesh_task, spirv_words, plain, paired, guest_traversal, plan] = stage;
++	       mesh_task, mesh_shared_bytes, spirv_words, plain, paired, guest_traversal, plan] = stage;
+ #endif
++	(void)mesh_shared_bytes;
+ 	(void)plan;
+ 	IoAll(io, id, info, specialization, vertex_formats, rect_parameters, mesh_task, guest_traversal);
+ }
+@@ -382,6 +387,9 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, StoreRecord
+ 			record.plan_loaded = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
+ 			module.module      = VisibilityMesh::Compile(spirv, m_graphics);
+ 			module.spirv_words = static_cast<uint32_t>(spirv.size());
++			if (module.info.stage == ShaderType::Mesh) {
++				module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(spirv);
++			}
+ 			if (!plain_spirv.empty()) {
+ 				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
+ 				if (module.plain == nullptr) {
+@@ -414,6 +422,9 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, StoreRecord
+ 				}
+ 				module.module      = VisibilityMesh::Compile(spirv, m_graphics);
+ 				module.spirv_words = static_cast<uint32_t>(spirv.size());
++				if (module.info.stage == ShaderType::Mesh) {
++					module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(spirv);
++				}
+ 				if (!plain_spirv.empty()) {
+ 					module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
+ 					if (module.plain == nullptr) {
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/shaders.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 41993f4..c087e49 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -18,6 +18,7 @@
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/renderer/renderTarget.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ #include "graphics/shader/rectListShader.h"
+ #include "graphics/shader/shader.h"
+@@ -35,6 +36,7 @@
+ #include <fmt/format.h>
+ #include <span>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -250,10 +252,15 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
+ 	}
+ 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
+ 	                                            ShaderRecompiler::IR::NativePushConstantSize};
+-	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
++	std::array<vk::DescriptorSetLayout, 3> set_layouts {pipeline.descriptor_set_layout,
++	                                                    graphics.image_heap_layout, nullptr};
++	uint32_t set_count = pipeline.uses_image_heap ? 2u : 1u;
++	if (pipeline.uses_ray_query && graphics.ray_query_layout) {
++		set_layouts[set_count++] = graphics.ray_query_layout;
++	}
+ 
+ 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
+-	pipeline_layout_info.setLayoutCount         = pipeline.uses_image_heap ? 2u : 1u;
++	pipeline_layout_info.setLayoutCount         = set_count;
+ 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
+ 	pipeline_layout_info.pushConstantRangeCount = 1;
+ 	pipeline_layout_info.pPushConstantRanges    = &push_constants;
+@@ -263,6 +270,137 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
+ 	                     vk::Result::eSuccess);
+ }
+ 
++uint32_t MeshLdsWgpPadDwords(size_t lds_usage_bytes, size_t cu_lds_bytes, size_t max_pad_bytes) {
++	constexpr size_t Granule           = 1024;
++	constexpr size_t MaxSubgroupsPerCu = 4;
++	constexpr size_t MinFreeCuBytes    = 4096;
++	constexpr size_t MinFreeWgpBytes   = 8192;
++	if (lds_usage_bytes == 0 || cu_lds_bytes < Granule * 4 || max_pad_bytes < Granule) {
++		return 0;
++	}
++	const size_t wgp_lds_bytes = cu_lds_bytes * 2;
++	const auto   align_up      = [](size_t v) { return (v + Granule - 1) & ~(Granule - 1); };
++	const auto   is_safe       = [&](size_t alloc) {
++        if (alloc == 0 || alloc > cu_lds_bytes) {
++            return true;
++        }
++        const size_t cu_waves  = std::min(cu_lds_bytes / alloc, MaxSubgroupsPerCu);
++        const size_t wgp_waves = std::min(wgp_lds_bytes / alloc, MaxSubgroupsPerCu * 2);
++        const size_t cu_free   = cu_lds_bytes - cu_waves * alloc;
++        const size_t wgp_free  = wgp_lds_bytes - wgp_waves * alloc;
++        return cu_free >= MinFreeCuBytes && wgp_free >= MinFreeWgpBytes;
++	};
++	const size_t base_alloc = align_up(lds_usage_bytes);
++	if (is_safe(base_alloc)) {
++		return 0;
++	}
++	for (size_t pad = Granule; pad <= max_pad_bytes; pad += Granule) {
++		const size_t next_alloc = base_alloc + pad;
++		if (next_alloc > cu_lds_bytes) {
++			break;
++		}
++		if (is_safe(next_alloc)) {
++			return static_cast<uint32_t>(pad / 4);
++		}
++	}
++	return 0;
++}
++
++uint32_t QueryMeshLdsWgpPadDwords(const GraphicContext& graphics, vk::Pipeline pipeline,
++                                  const ShaderModule& mesh_module, uint32_t existing_pad_dwords) {
++	if (!graphics.amd_shader_info_enabled || graphics.fn_get_shader_info == nullptr || !pipeline) {
++		return 0;
++	}
++	VkShaderStatisticsInfoAMD stats {};
++	size_t                    stats_size = sizeof(stats);
++	if (graphics.fn_get_shader_info(graphics.device, pipeline, VK_SHADER_STAGE_MESH_BIT_EXT,
++	                                VK_SHADER_INFO_TYPE_STATISTICS_AMD, &stats_size,
++	                                &stats) != VK_SUCCESS ||
++	    stats_size < sizeof(stats)) {
++		return 0;
++	}
++	const auto& limits       = graphics.mesh_shader_properties;
++	size_t      shared_limit = limits.maxMeshSharedMemorySize;
++	if (mesh_module.mesh_task) {
++		constexpr size_t PayloadBytes = ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount * 4u;
++		const size_t     payload_budget = limits.maxMeshPayloadAndSharedMemorySize > PayloadBytes
++		                                      ? limits.maxMeshPayloadAndSharedMemorySize - PayloadBytes
++		                                      : 0;
++		shared_limit = std::min(shared_limit, payload_budget);
++	}
++	const size_t base_shared_bytes = mesh_module.mesh_shared_bytes != 0
++	                                     ? mesh_module.mesh_shared_bytes
++	                                     : stats.resourceUsage.ldsUsageSizeInBytes;
++	const size_t shared_bytes = base_shared_bytes + static_cast<size_t>(existing_pad_dwords) * 4u;
++	if (shared_limit <= shared_bytes) {
++		return 0;
++	}
++	return MeshLdsWgpPadDwords(stats.resourceUsage.ldsUsageSizeInBytes,
++	                           stats.resourceUsage.ldsSizePerLocalWorkGroup,
++	                           shared_limit - shared_bytes);
++}
++
++namespace {
++
++struct MeshLayerSpecialization {
++	std::array<vk::SpecializationMapEntry, 3> mesh_entries {};
++	std::array<uint32_t, 3>                   mesh_data {};
++	vk::SpecializationInfo                    mesh_info {};
++	vk::SpecializationMapEntry                fragment_entry {};
++	uint32_t                                  fragment_data = 0;
++	vk::SpecializationInfo                    fragment_info {};
++
++	void Configure(uint32_t layer_base, uint32_t layer_count, bool fragment_reads_layer,
++	               uint32_t allocation_dwords = 0) {
++		uint32_t   mesh_count = 0;
++		const auto add_mesh   = [&](uint32_t id, uint32_t value) {
++			mesh_entries[mesh_count] = {.constantID = id,
++			                            .offset     = mesh_count * static_cast<uint32_t>(sizeof(uint32_t)),
++			                            .size       = sizeof(uint32_t)};
++			mesh_data[mesh_count]    = value;
++			mesh_count++;
++		};
++		if (allocation_dwords != 0u) {
++			add_mesh(ShaderRecompiler::Spirv::MeshAllocationLengthSpecId, allocation_dwords);
++		}
++		if (layer_count != 0u) {
++			add_mesh(ShaderRecompiler::Spirv::MeshLayerBaseSpecId, layer_base);
++			add_mesh(ShaderRecompiler::Spirv::MeshLayerCountSpecId, layer_count);
++		}
++		mesh_info = {.mapEntryCount = mesh_count,
++		             .pMapEntries   = mesh_entries.data(),
++		             .dataSize      = mesh_count * sizeof(uint32_t),
++		             .pData         = mesh_data.data()};
++
++		fragment_entry = {.constantID = ShaderRecompiler::Spirv::MeshLayerBaseSpecId,
++		                  .offset     = 0,
++		                  .size       = sizeof(uint32_t)};
++		fragment_data  = layer_base;
++		fragment_info  = {.mapEntryCount =
++		                      layer_count != 0u && layer_base != 0u && fragment_reads_layer ? 1u : 0u,
++		                  .pMapEntries = &fragment_entry,
++		                  .dataSize    = sizeof(uint32_t),
++		                  .pData       = &fragment_data};
++	}
++
++	[[nodiscard]] const vk::SpecializationInfo* Mesh() const {
++		return mesh_info.mapEntryCount != 0u ? &mesh_info : nullptr;
++	}
++
++	[[nodiscard]] const vk::SpecializationInfo* Fragment() const {
++		return fragment_info.mapEntryCount != 0u ? &fragment_info : nullptr;
++	}
++};
++
++bool FragmentReadsLayer(const ShaderModule* pixel) {
++	return pixel != nullptr &&
++	       std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
++		       return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
++	       });
++}
++
++}
++
+ #if defined(ANYPS5_KYTY)
+ namespace {
+ 
+@@ -296,11 +434,32 @@ public:
+ 			tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
+ 		}
+ 
++		if (mesh && static_params.mesh_layer_count != 0u) {
++			layer_spec.Configure(static_params.mesh_layer_base, static_params.mesh_layer_count,
++			                     FragmentReadsLayer(pixel));
++		}
++
+ 		for (const auto* stage: stages) {
+ 			if (stage != nullptr) {
+-				shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
+-				                                       .module = stage->module,
+-				                                       .pName  = "main"};
++				const auto                    native = NativeShaderStage(stage->info.stage);
++				const vk::SpecializationInfo* spec   = nullptr;
++				if (native == vk::ShaderStageFlagBits::eMeshEXT) {
++					spec = layer_spec.Mesh();
++				} else if (native == vk::ShaderStageFlagBits::eFragment) {
++					spec = layer_spec.Fragment();
++				}
++				const uint32_t slot = shader_stage_count++;
++				const uint32_t req_subgroup = graphics.StageSubgroupSize(native, stage->info.wave_size);
++				void*          stage_next   = nullptr;
++				if (req_subgroup != 0u) {
++					stage_subgroup_sizes[slot].requiredSubgroupSize = req_subgroup;
++					stage_next = &stage_subgroup_sizes[slot];
++				}
++				shader_stages[slot] = {.pNext               = stage_next,
++				                       .stage               = native,
++				                       .module              = stage->module,
++				                       .pName               = "main",
++				                       .pSpecializationInfo = spec};
+ 			}
+ 		}
+ 		if (task_module) {
+@@ -401,6 +560,7 @@ public:
+ 				const auto native_stage = NativeShaderStage(stage->info.stage);
+ 				AddLayoutBindings(descriptor_bindings, stage->info, native_stage, native_bindings);
+ 				uses_image_heap |= stage->info.info.uses_image_heap;
++				uses_ray_query |= stage->info.info.ray_query;
+ 				push_stages |= native_stage;
+ 			}
+ 		}
+@@ -460,9 +620,18 @@ public:
+ 	}
+ 	KYTY_CLASS_NO_COPY(GraphicsPipelineState);
+ 
++	std::array<vk::ShaderModule, 3> ReleaseGeneratedModules() {
++		return {
++		    std::exchange(task_module, nullptr),
++		    std::exchange(tess_control_shader_module, nullptr),
++		    std::exchange(tess_eval_shader_module, nullptr),
++		};
++	}
++
+ 	void ApplyLayout(PipelineCache::Pipeline& pipeline) {
+ 		pipeline.push_stages = push_stages;
+ 		pipeline.uses_image_heap |= uses_image_heap;
++		pipeline.uses_ray_query |= uses_ray_query;
+ 		CreateLayouts(m_graphics, pipeline, descriptor_bindings);
+ 	}
+ 
+@@ -473,10 +642,59 @@ public:
+ 		const ScopedDriverCreation creation(
+ 		    {Name(0, mesh ? "ms" : "vs"), Name(1, "hs"), Name(2, "ds"), Name(3, "ps")},
+ 		    {Hash(0), Hash(1), Hash(2), Hash(3)});
+-		return m_graphics.device.createGraphicsPipelines(cache, 1, &pipeline_info, nullptr, &out);
++		const auto result =
++		    m_graphics.device.createGraphicsPipelines(cache, 1, &pipeline_info, nullptr, &out);
++		if (result != vk::Result::eSuccess || !mesh || m_stages[3] == nullptr || !out ||
++		    !m_graphics.amd_shader_info_enabled) {
++			return result;
++		}
++		vk::PipelineShaderStageCreateInfo* mesh_stage = nullptr;
++		for (uint32_t i = 0; i < shader_stage_count; i++) {
++			if (shader_stages[i].stage == vk::ShaderStageFlagBits::eMeshEXT) {
++				mesh_stage = &shader_stages[i];
++				break;
++			}
++		}
++		if (mesh_stage == nullptr) {
++			return result;
++		}
++		uint32_t total_pad = 0;
++		for (int attempt = 0; attempt < 2; attempt++) {
++			const uint32_t pad = QueryMeshLdsWgpPadDwords(m_graphics, out, *m_stages[0], total_pad);
++			if (pad == 0) {
++				return vk::Result::eSuccess;
++			}
++			total_pad += pad;
++			MeshLayerSpecialization padded_spec;
++			padded_spec.Configure(m_key.static_params.mesh_layer_base,
++			                      m_key.static_params.mesh_layer_count, false,
++			                      ShaderRecompiler::Spirv::MeshAllocationBaseDwords + total_pad);
++			const auto* saved               = mesh_stage->pSpecializationInfo;
++			mesh_stage->pSpecializationInfo = padded_spec.Mesh();
++			vk::Pipeline padded             = nullptr;
++			const auto   padded_result      = m_graphics.device.createGraphicsPipelines(
++			    cache, 1, &pipeline_info, nullptr, &padded);
++			mesh_stage->pSpecializationInfo = saved;
++			if (padded_result == vk::Result::eSuccess && padded) {
++				m_graphics.device.destroyPipeline(out, nullptr);
++				out = padded;
++				continue;
++			}
++			if (padded) {
++				m_graphics.device.destroyPipeline(padded, nullptr);
++			}
++			if (flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) {
++				m_graphics.device.destroyPipeline(out, nullptr);
++				out = nullptr;
++				return padded_result;
++			}
++			return vk::Result::eSuccess;
++		}
++		return vk::Result::eSuccess;
+ 	}
+ 
+-	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part) {
++	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part,
++	                           vk::PipelineCache driver_cache) {
+ 		using Flag = vk::GraphicsPipelineLibraryFlagBitsEXT;
+ 		vk::GraphicsPipelineLibraryCreateInfoEXT library {};
+ 		vk::PipelineRenderingCreateInfo          view_only {};
+@@ -531,7 +749,7 @@ public:
+ 			const ScopedDriverCreation creation(
+ 			    {Name(0, "vs-lib"), Name(1, "hs-lib"), Name(2, "ds-lib"), Name(3, "ps-lib")},
+ 			    {Hash(0), Hash(1), Hash(2), Hash(3)});
+-			result = m_graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &handle);
++			result = m_graphics.device.createGraphicsPipelines(driver_cache, 1, &create, nullptr, &handle);
+ 		}
+ 		return result == vk::Result::eSuccess ? handle : vk::Pipeline {};
+ 	}
+@@ -552,8 +770,10 @@ public:
+ 	vk::ShaderModule                           tess_control_shader_module = nullptr;
+ 	vk::ShaderModule                           tess_eval_shader_module    = nullptr;
+ 	vk::ShaderModule                           task_module                = nullptr;
+-	std::array<vk::PipelineShaderStageCreateInfo, 6> shader_stages {};
+-	uint32_t                                         shader_stage_count = 0;
++	MeshLayerSpecialization                    layer_spec;
++	std::array<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo, 6> stage_subgroup_sizes {};
++	std::array<vk::PipelineShaderStageCreateInfo, 6>                     shader_stages {};
++	uint32_t                                                             shader_stage_count = 0;
+ 	vk::VertexInputAttributeDescription input_attr[ShaderVertexInputInfo::RES_MAX] {};
+ 	vk::VertexInputBindingDescription   input_desc[ShaderVertexInputInfo::RES_MAX] {};
+ 	vk::PipelineVertexInputStateCreateInfo                     vertex_input_info {};
+@@ -569,6 +789,7 @@ public:
+ 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
+ 	vk::ShaderStageFlags                        push_stages;
+ 	bool                                        uses_image_heap = false;
++	bool                                        uses_ray_query  = false;
+ 	vk::PipelineDepthStencilStateCreateInfo     depth_stencil_info {};
+ 	std::vector<vk::DynamicState>               dynamic_states;
+ 	vk::PipelineDynamicStateCreateInfo          dynamic_state {};
+@@ -610,17 +831,23 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
+ 	return state.Create(cache, layout.pipeline_layout, flags, out);
+ }
+ 
+-vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
+-                                           bool native_bindings, const GraphicsPipelineKey& key,
+-                                           const std::array<const ShaderModule*, 4>& stages,
+-                                           PipelineLibraryPart                         part) {
++BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
++                                                           bool native_bindings, const GraphicsPipelineKey& key,
++                                                           const std::array<const ShaderModule*, 4>& stages,
++                                                           PipelineLibraryPart                       part,
++                                                           vk::PipelineCache                         driver_cache) {
+ 	GraphicsPipelineState state(graphics, key, stages, native_bindings,
+ 	                            part == PipelineLibraryPart::PreRasterization);
+-	return state.CreateLibrary(layout, part);
++	const auto            pipeline = state.CreateLibrary(layout, part, driver_cache);
++	if (!pipeline) {
++		return {};
++	}
++	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules()};
+ }
+ 
+ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
+-                                  std::span<const vk::Pipeline> libraries) {
++                                  std::span<const vk::Pipeline> libraries,
++                                  vk::PipelineCache             driver_cache) {
+ 	vk::PipelineLibraryCreateInfoKHR linked {};
+ 	linked.libraryCount = static_cast<uint32_t>(libraries.size());
+ 	linked.pLibraries   = libraries.data();
+@@ -628,7 +855,7 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
+ 	create.pNext        = &linked;
+ 	create.layout       = layout;
+ 	vk::Pipeline handle = nullptr;
+-	if (graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &handle) != vk::Result::eSuccess) {
++	if (graphics.device.createGraphicsPipelines(driver_cache, 1, &create, nullptr, &handle) != vk::Result::eSuccess) {
+ 		return {};
+ 	}
+ 	return handle;
+@@ -891,6 +1118,7 @@ static vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache:
+ 	pipeline.native_bindings = module.info.table_mode;
+ 	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
+ 	pipeline.uses_image_heap = module.info.info.uses_image_heap;
++	pipeline.uses_ray_query  = module.info.info.ray_query;
+ 	pipeline.push_stages     = vk::ShaderStageFlagBits::eCompute;
+ 	CreateLayouts(graphics, pipeline, descriptor_bindings);
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+index 5e4f7a8..302f298 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2180,6 +2180,39 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 		}
+ 	}
+ 
++	const bool mesh_exports_layer =
++	    mesh_active &&
++	    std::ranges::any_of(state.vertex_info[0].stage.module->info.info.outputs,
++	                        [](const auto& output) {
++		                        return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
++	                        });
++	uint32_t render_layers = std::numeric_limits<uint32_t>::max();
++	for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
++		render_layers = std::min(render_layers, m_draw_targets->colors[i].desc.view_info.layer_count);
++	}
++	if (m_draw_targets->depth.image_id) {
++		render_layers = std::min(render_layers, m_draw_targets->depth.desc.view_info.layer_count);
++	}
++	if (render_layers == std::numeric_limits<uint32_t>::max()) {
++		render_layers = 1u;
++	}
++	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
++	const bool     split_mesh_layers = mesh_exports_layer && max_mesh_layers != 0u && render_layers > max_mesh_layers;
++	if (split_mesh_layers) {
++		if (m_draw_targets->depth.image_id) {
++			EXIT("mesh layer windows require color-only layered rendering\n");
++		}
++		const auto& mesh_program = state.vertex_info[0].stage.module->info;
++		const bool  mesh_writes_memory =
++		    mesh_program.has_address_writes || mesh_program.info.uses_gds ||
++		    std::ranges::any_of(mesh_program.info.buffers, [](const auto& b) { return b.written; }) ||
++		    std::ranges::any_of(mesh_program.info.images, [](const auto& img) { return img.written; });
++		if (mesh_writes_memory) {
++			EXIT("mesh layer windows refuse mesh shaders that write memory (hash=0x%016" PRIx64 ")\n",
++			     mesh_program.shader_hash);
++		}
++	}
++
+ 	std::array<const ShaderStageRuntime*, 4> stage_runtimes {};
+ 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+ 		stage_runtimes[i] = &state.vertex_info[i].stage;
+@@ -2225,16 +2258,36 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 		}
+ 	}
+ 
+-	auto* const pipeline_ptr =
+-	    state_template != nullptr && state_template->pipeline != nullptr
+-	        ? static_cast<PipelineCache::Pipeline*>(state_template->pipeline)
+-	        : m_context.GetPipelineCache().GetGraphicsPipeline(
+-	              buffer, state, *m_draw_targets,
+-	              Config::AsyncPipelinesEnabled() &&
+-	                  DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
+-	                  !SmallColorTargetDraw(buffer.GetRegisters()));
+-	if (pipeline_ptr == nullptr) {
+-		return;
++	const bool allow_async =
++	    Config::AsyncPipelinesEnabled() &&
++	    DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
++	    !SmallColorTargetDraw(buffer.GetRegisters());
++	std::vector<PipelineCache::Pipeline*> window_pipelines;
++	PipelineCache::Pipeline*              pipeline_ptr = nullptr;
++	if (split_mesh_layers) {
++		bool all_ready = true;
++		for (uint32_t base = 0; base < render_layers; base += max_mesh_layers) {
++			const uint32_t count = std::min(max_mesh_layers, render_layers - base);
++			auto* const    window_pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(
++			    buffer, state, *m_draw_targets, allow_async, false, {base, count});
++			if (window_pipeline == nullptr) {
++				all_ready = false;
++			}
++			window_pipelines.push_back(window_pipeline);
++		}
++		if (!all_ready) {
++			return;
++		}
++		pipeline_ptr = window_pipelines.front();
++	} else {
++		pipeline_ptr =
++		    state_template != nullptr && state_template->pipeline != nullptr
++		        ? static_cast<PipelineCache::Pipeline*>(state_template->pipeline)
++		        : m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets,
++		                                                           allow_async);
++		if (pipeline_ptr == nullptr) {
++			return;
++		}
+ 	}
+ 	auto& pipeline = *pipeline_ptr;
+ 	if (pipeline.uses_image_heap) {
+@@ -2254,8 +2307,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 	auto&                            bindings = m_graphics_bindings;
+ 	std::array<PreparedBindings*, 4> descriptor_stages {};
+ 	uint32_t                         stage_count = 0;
+-	if (!state_templates && m_draw_resource_key != 0 && !pipeline.uses_image_heap &&
+-	    DrawTemplateEligible(runtimes)) {
++	if (!state_templates && !split_mesh_layers && m_draw_resource_key != 0 &&
++	    !pipeline.uses_image_heap && DrawTemplateEligible(runtimes)) {
+ 		template_key  = DrawTemplateKey(m_draw_resource_key, pipeline_ptr, *m_draw_targets);
+ 		draw_template = FindDrawTemplate(template_key, runtimes);
+ 	}
+@@ -2588,6 +2641,65 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 			});
+ 		}
+ 	}
++	if (split_mesh_layers) {
++		auto&      cache = m_context.GetTextureCache();
++		const auto rows  = mesh_task
++		                       ? 0u
++		                       : MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
++		                                                    limits.maxMeshWorkGroupTotalCount, mesh_groups);
++		bool       reset_first_instance = false;
++		size_t     window_index         = 0;
++		for (uint32_t base = 0; base < render_layers; base += max_mesh_layers, window_index++) {
++			const uint32_t window_layers    = std::min(max_mesh_layers, render_layers - base);
++			auto&          window_pipeline  = *window_pipelines[window_index];
++			RenderState    window_rendering = rendering;
++			window_rendering.num_layers     = window_layers;
++			for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
++				const auto& target = m_draw_targets->colors[i];
++				if (window_rendering.color_attachments[target.target_slot].image_view == nullptr) {
++					continue;
++				}
++				auto window_view        = target.desc.view_info;
++				window_view.base_layer += base;
++				window_view.layer_count = window_layers;
++				window_view.type        = target.desc.view_info.type == vk::ImageViewType::e1DArray
++				                              ? vk::ImageViewType::e1DArray
++				                              : vk::ImageViewType::e2DArray;
++				window_rendering.color_attachments[target.target_slot].image_view =
++				    cache.FindImageView(target.image_id, window_view);
++			}
++			buffer.BeginRendering(window_rendering);
++			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, window_pipeline.pipeline);
++			if (mesh_task) {
++				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
++			} else {
++				MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
++					if (first != 0 || reset_first_instance) {
++						vk_buffer.pushConstants(window_pipeline.pipeline_layout,
++						                        window_pipeline.push_stages,
++						                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
++						                        sizeof(uint32_t), &first);
++						reset_first_instance = false;
++					}
++					vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
++				});
++				if (draw.instance_count > rows) {
++					reset_first_instance = true;
++				}
++			}
++		}
++		Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
++		Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
++		if (shader_write_stages) {
++			buffer.DeferShaderWriteBarrier(shader_write_stages);
++			m_shader_write_queue    = m_guest_queue;
++			m_shader_write_deferred = true;
++		}
++		if (query_bias) {
++			dynamic_state.SetDepthBiasEnabled(false);
++		}
++		return;
++	}
+ 	buffer.BeginRendering(rendering);
+ 	if (rendering.num_color_attachments == 0 && !rendering.depth_stencil_attachment.has_depth &&
+ 	    !rendering.depth_stencil_attachment.has_stencil && SarosGpuDetailFrame(m_context)) {
+diff --git a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt.comp b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt.comp
+index e34dc79..bc20966 100644
+--- a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt.comp
++++ b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt.comp
+@@ -1,20 +1,22 @@
+-#version 450
+-#extension GL_GOOGLE_include_directive : require
+-layout(constant_id = 0) const uint ELEMENT_BYTES = 4u;
+-layout(constant_id = 1) const uint TILE = 0u;
+-const uint BLOCK_BYTES = 65536u;
+-#include "gpu_tiler_standard64.inc"
+-uvec3 block_extent() {
+-	uint width = ELEMENT_BYTES <= 2 ? 256u : (ELEMENT_BYTES <= 8 ? 128u : 64u);
+-	return uvec3(width, BLOCK_BYTES / (width * ELEMENT_BYTES), 1u);
+-}
+-uint block_offset(uvec3 p) {
+-	uvec4 s = ELEMENT_BYTES == 1 ? uvec4(7, 7, 6, 6) :
+-	          ELEMENT_BYTES == 2 ? uvec4(7, 6, 6, 5) :
+-	          ELEMENT_BYTES == 4 ? uvec4(6, 6, 5, 5) :
+-	          ELEMENT_BYTES == 8 ? uvec4(6, 5, 5, 4) : uvec4(5, 5, 4, 4);
+-	uint delta = (((p.x >> s.x) & 1u) << 8) ^ (((p.y >> s.y) & 1u) << 9) ^
+-	             (((p.x >> s.z) & 1u) << 10) ^ (((p.y >> s.w) & 1u) << 11);
+-	return standard64_offset(p.xy) ^ delta;
+-}
+-#include "gpu_tiler_common.inc"
++#version 450
++#extension GL_GOOGLE_include_directive : require
++layout(constant_id = 0) const uint ELEMENT_BYTES = 4u;
++layout(constant_id = 1) const uint TILE = 0u;
++const uint BLOCK_BYTES = 65536u;
++#include "gpu_tiler_standard64.inc"
++uvec3 block_extent() {
++	uint width = ELEMENT_BYTES <= 2 ? 256u : (ELEMENT_BYTES <= 8 ? 128u : 64u);
++	return uvec3(width, BLOCK_BYTES / (width * ELEMENT_BYTES), 1u);
++}
++uint block_offset(uvec3 p) {
++	uvec4 s;
++	if (ELEMENT_BYTES == 1) s = uvec4(7, 7, 6, 6);
++	else if (ELEMENT_BYTES == 2) s = uvec4(7, 6, 6, 5);
++	else if (ELEMENT_BYTES == 4) s = uvec4(6, 6, 5, 5);
++	else if (ELEMENT_BYTES == 8) s = uvec4(6, 5, 5, 4);
++	else s = uvec4(5, 5, 4, 4);
++	uint delta = (((p.x >> s.x) & 1u) << 8) ^ (((p.y >> s.y) & 1u) << 9) ^
++	             (((p.x >> s.z) & 1u) << 10) ^ (((p.y >> s.w) & 1u) << 11);
++	return standard64_offset(p.xy) ^ delta;
++}
++#include "gpu_tiler_common.inc"
+diff --git a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt_3d.comp b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt_3d.comp
+index 6cb079de..2299207 100644
+--- a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt_3d.comp
++++ b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_prt_3d.comp
+@@ -1,17 +1,19 @@
+-#version 450
+-#extension GL_GOOGLE_include_directive : require
+-layout(constant_id = 0) const uint ELEMENT_BYTES = 4u;
+-layout(constant_id = 1) const uint TILE = 0u;
+-const uint BLOCK_BYTES = 65536u;
+-#include "gpu_tiler_standard64_3d.inc"
+-uvec3 block_extent() { return standard64_3d_extent(); }
+-uint block_offset(uvec3 p) {
+-	uvec4 s = ELEMENT_BYTES == 1 ? uvec4(4, 5, 4, 4) :
+-	          ELEMENT_BYTES == 2 ? uvec4(4, 4, 3, 4) :
+-	          ELEMENT_BYTES == 4 ? uvec4(4, 4, 3, 3) :
+-	          ELEMENT_BYTES == 8 ? uvec4(3, 4, 3, 3) : uvec4(3, 3, 2, 3);
+-	uint delta = (((p.y >> s.x) & 1u) << 10) ^ (((p.x >> s.y) & 1u) << 10) ^
+-	             (((p.x >> s.z) & 1u) << 11) ^ (((p.z >> s.w) & 1u) << 11);
+-	return standard64_3d_offset(p) ^ delta;
+-}
+-#include "gpu_tiler_common.inc"
++#version 450
++#extension GL_GOOGLE_include_directive : require
++layout(constant_id = 0) const uint ELEMENT_BYTES = 4u;
++layout(constant_id = 1) const uint TILE = 0u;
++const uint BLOCK_BYTES = 65536u;
++#include "gpu_tiler_standard64_3d.inc"
++uvec3 block_extent() { return standard64_3d_extent(); }
++uint block_offset(uvec3 p) {
++	uvec4 s;
++	if (ELEMENT_BYTES == 1) s = uvec4(4, 5, 4, 4);
++	else if (ELEMENT_BYTES == 2) s = uvec4(4, 4, 3, 4);
++	else if (ELEMENT_BYTES == 4) s = uvec4(4, 4, 3, 3);
++	else if (ELEMENT_BYTES == 8) s = uvec4(3, 4, 3, 3);
++	else s = uvec4(3, 3, 2, 3);
++	uint delta = (((p.y >> s.x) & 1u) << 10) ^ (((p.x >> s.y) & 1u) << 10) ^
++	             (((p.x >> s.z) & 1u) << 11) ^ (((p.z >> s.w) & 1u) << 11);
++	return standard64_3d_offset(p) ^ delta;
++}
++#include "gpu_tiler_common.inc"
+diff --git a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_standard64_3d.inc b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_standard64_3d.inc
+index c35851c..f196f49 100644
+--- a/core/kyty/graphics/host_gpu/shaders/gpu_tiler_standard64_3d.inc
++++ b/core/kyty/graphics/host_gpu/shaders/gpu_tiler_standard64_3d.inc
+@@ -1,17 +1,19 @@
+-#include "gpu_tiler_standard4_3d.inc"
+-uvec3 standard64_3d_extent() {
+-	if (ELEMENT_BYTES == 1) return uvec3(64, 32, 32);
+-	if (ELEMENT_BYTES == 2) return uvec3(32, 32, 32);
+-	if (ELEMENT_BYTES == 4) return uvec3(32, 32, 16);
+-	if (ELEMENT_BYTES == 8) return uvec3(32, 16, 16);
+-	return uvec3(16, 16, 16);
+-}
+-uint standard64_3d_offset(uvec3 p) {
+-	uvec4 s = ELEMENT_BYTES == 1 ? uvec4(4, 4, 4, 5) :
+-	          ELEMENT_BYTES == 2 ? uvec4(3, 4, 4, 4) :
+-	          ELEMENT_BYTES == 4 ? uvec4(3, 3, 4, 4) :
+-	          ELEMENT_BYTES == 8 ? uvec4(3, 3, 3, 4) : uvec4(2, 3, 3, 3);
+-	return standard3d_offset(p) ^ (((p.x >> s.x) & 1u) << 12) ^
+-	       (((p.z >> s.y) & 1u) << 13) ^ (((p.y >> s.z) & 1u) << 14) ^
+-	       (((p.x >> s.w) & 1u) << 15);
+-}
++#include "gpu_tiler_standard4_3d.inc"
++uvec3 standard64_3d_extent() {
++	if (ELEMENT_BYTES == 1) return uvec3(64, 32, 32);
++	if (ELEMENT_BYTES == 2) return uvec3(32, 32, 32);
++	if (ELEMENT_BYTES == 4) return uvec3(32, 32, 16);
++	if (ELEMENT_BYTES == 8) return uvec3(32, 16, 16);
++	return uvec3(16, 16, 16);
++}
++uint standard64_3d_offset(uvec3 p) {
++	uvec4 s;
++	if (ELEMENT_BYTES == 1) s = uvec4(4, 4, 4, 5);
++	else if (ELEMENT_BYTES == 2) s = uvec4(3, 4, 4, 4);
++	else if (ELEMENT_BYTES == 4) s = uvec4(3, 3, 4, 4);
++	else if (ELEMENT_BYTES == 8) s = uvec4(3, 3, 3, 4);
++	else s = uvec4(2, 3, 3, 3);
++	return standard3d_offset(p) ^ (((p.x >> s.x) & 1u) << 12) ^
++	       (((p.z >> s.y) & 1u) << 13) ^ (((p.y >> s.z) & 1u) << 14) ^
++	       (((p.x >> s.w) & 1u) << 15);
++}
+diff --git a/core/kyty/graphics/host_gpu/vulkanCommon.cpp b/core/kyty/graphics/host_gpu/vulkanCommon.cpp
+index 4fbb34f..f411a73 100644
+--- a/core/kyty/graphics/host_gpu/vulkanCommon.cpp
++++ b/core/kyty/graphics/host_gpu/vulkanCommon.cpp
+@@ -13,6 +13,11 @@
+ #include "graphics/guest_gpu/gpu_defs.h"
+ #include <array>
+ #include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++#include <unordered_map>
+ 
+ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
+ 
+@@ -117,6 +122,115 @@ constexpr auto MakeFormatLookup() {
+ 
+ constexpr auto kFormatLookup = MakeFormatLookup();
+ 
++struct RendererPipelineCache {
++	vk::PipelineCache     cache = nullptr;
++	std::filesystem::path path;
++	std::string           signature;
++	size_t                saved_size = 0;
++};
++
++std::mutex                                          g_renderer_cache_mutex;
++std::unordered_map<VkDevice, RendererPipelineCache> g_renderer_caches;
++
++std::string RendererCacheSignature(const vk::PhysicalDeviceProperties& properties) {
++	auto sig = fmt::format("KytyRenderer1:{:08x}:{:08x}:{:08x}:", properties.vendorID, properties.deviceID,
++	                       properties.driverVersion);
++	for (const auto byte: properties.pipelineCacheUUID) {
++		sig += fmt::format("{:02x}", byte);
++	}
++	sig.push_back('\n');
++	return sig;
++}
++
++void SaveRendererPipelineCacheLocked(vk::Device device, RendererPipelineCache& entry) {
++	if (!entry.cache || entry.path.empty()) return;
++	size_t size = 0;
++	if (device.getPipelineCacheData(entry.cache, &size, nullptr) != vk::Result::eSuccess || size == 0) return;
++	if (size == entry.saved_size) return;
++	std::vector<uint8_t> bytes(size);
++	if (device.getPipelineCacheData(entry.cache, &size, bytes.data()) != vk::Result::eSuccess || size == 0) return;
++	std::error_code error;
++	if (!entry.path.parent_path().empty()) {
++		std::filesystem::create_directories(entry.path.parent_path(), error);
++	}
++	if (error) return;
++	const auto    tmp = entry.path.string() + ".tmp";
++	std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++	if (!out) return;
++	out.write(entry.signature.data(), static_cast<std::streamsize>(entry.signature.size()));
++	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(size));
++	out.close();
++	if (!out) {
++		std::filesystem::remove(tmp, error);
++		return;
++	}
++	std::filesystem::rename(tmp, entry.path, error);
++	if (error) {
++		std::filesystem::remove(entry.path, error);
++		error.clear();
++		std::filesystem::rename(tmp, entry.path, error);
++		if (error) {
++			std::filesystem::remove(tmp, error);
++			return;
++		}
++	}
++	entry.saved_size = size;
++}
++
++}
++
++void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProperties& properties,
++                               const std::filesystem::path& path) {
++	if (!device || path.empty()) return;
++	const auto           signature = RendererCacheSignature(properties);
++	std::vector<uint8_t> initial;
++	std::error_code      error;
++	if (std::filesystem::is_regular_file(path, error)) {
++		std::ifstream in(path, std::ios::binary | std::ios::ate);
++		if (in) {
++			const auto file_size = in.tellg();
++			if (file_size > static_cast<std::streamoff>(signature.size())) {
++				in.seekg(0, std::ios::beg);
++				std::string file_sig(signature.size(), '\0');
++				if (in.read(file_sig.data(), static_cast<std::streamsize>(signature.size())) &&
++				    file_sig == signature) {
++					initial.resize(static_cast<size_t>(file_size) - signature.size());
++					if (!in.read(reinterpret_cast<char*>(initial.data()),
++					             static_cast<std::streamsize>(initial.size()))) {
++						initial.clear();
++					}
++				}
++			}
++		}
++	}
++	vk::PipelineCacheCreateInfo info {.initialDataSize = initial.size(),
++	                                  .pInitialData    = initial.empty() ? nullptr : initial.data()};
++	vk::PipelineCache           cache = nullptr;
++	if (device.createPipelineCache(&info, nullptr, &cache) != vk::Result::eSuccess && !initial.empty()) {
++		info  = {};
++		cache = nullptr;
++		if (device.createPipelineCache(&info, nullptr, &cache) != vk::Result::eSuccess) {
++			cache = nullptr;
++		}
++	}
++	if (cache) {
++		const std::scoped_lock lock(g_renderer_cache_mutex);
++		const auto [it, inserted] = g_renderer_caches.try_emplace(
++		    static_cast<VkDevice>(device), RendererPipelineCache {cache, path, signature, initial.size()});
++		if (!inserted) {
++			device.destroyPipelineCache(cache, nullptr);
++		}
++	}
++}
++
++void CloseRendererPipelineCache(vk::Device device) {
++	if (!device) return;
++	const std::scoped_lock lock(g_renderer_cache_mutex);
++	const auto             found = g_renderer_caches.find(static_cast<VkDevice>(device));
++	if (found == g_renderer_caches.end()) return;
++	SaveRendererPipelineCacheLocked(device, found->second);
++	device.destroyPipelineCache(found->second.cache, nullptr);
++	g_renderer_caches.erase(found);
+ }
+ 
+ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
+@@ -187,10 +301,25 @@ vk::Pipeline CreateComputePipeline(vk::Device device, std::span<const uint32_t>
+ 	create.stage.module   = shader;
+ 	create.stage.pName    = "main";
+ 	create.layout         = layout;
++	vk::PipelineCache cache = nullptr;
++	{
++		const std::scoped_lock lock(g_renderer_cache_mutex);
++		if (const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
++		    found != g_renderer_caches.end()) {
++			cache = found->second.cache;
++		}
++	}
+ 	vk::Pipeline pipeline = nullptr;
+-	const auto   result   = device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
++	const auto   result   = device.createComputePipelines(cache, 1, &create, nullptr, &pipeline);
+ 	device.destroyShaderModule(shader, nullptr);
+ 	RequireVulkanSuccess(result, operation);
++	if (cache) {
++		const std::scoped_lock lock(g_renderer_cache_mutex);
++		if (const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
++		    found != g_renderer_caches.end()) {
++			SaveRendererPipelineCacheLocked(device, found->second);
++		}
++	}
+ 	return pipeline;
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/vulkanCommon.h b/core/kyty/graphics/host_gpu/vulkanCommon.h
+index fe2f4ed..325b5f5 100644
+--- a/core/kyty/graphics/host_gpu/vulkanCommon.h
++++ b/core/kyty/graphics/host_gpu/vulkanCommon.h
+@@ -14,6 +14,7 @@
+ #include "graphics/guest_gpu/gpu_defs.h"
+ 
+ #include <cstdint>
++#include <filesystem>
+ #include <fmt/format.h>
+ #include <span>
+ #include <string>
+@@ -29,6 +30,9 @@ void        RequireVulkanSuccess(vk::Result result, const char* operation);
+ vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device);
+ vk::Pipeline     CreateComputePipeline(vk::Device device, std::span<const uint32_t> code,
+                                        vk::PipelineLayout layout, const char* operation);
++void             OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProperties& properties,
++                                           const std::filesystem::path& path);
++void             CloseRendererPipelineCache(vk::Device device);
+ 
+ [[nodiscard]] constexpr bool IsHdrSwapchainFormat(vk::Format format) {
+ 	switch (format) {
+diff --git a/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index 0576fac..b16716b 100644
+--- a/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -10,6 +10,7 @@
+ #include "graphics/shader/SpirvLoopFuel.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #if defined(ANYPS5_KYTY)
+ #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+ #endif
+@@ -529,6 +530,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	LOGF("Vulkan graphics pipeline libraries: %s\n", graphics.pipeline_library_enabled ? "true" : "false");
+ #endif
+ 	graphics.sampler_filter_minmax_enabled      = supported12.samplerFilterMinmax;
++	graphics.amd_shader_info_enabled =
++	    HasExtension(available_extensions, VK_AMD_SHADER_INFO_EXTENSION_NAME);
++	if (graphics.amd_shader_info_enabled) {
++		add(VK_AMD_SHADER_INFO_EXTENSION_NAME);
++	}
+ 
+ 	auto features12                     = WindowContext::RequiredVulkan12Features();
+ 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
+@@ -557,20 +563,35 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	vk::StructureChain<
+ 	    vk::PhysicalDeviceProperties2, vk::PhysicalDeviceFloatControlsProperties,
+ 	    vk::PhysicalDeviceRobustness2PropertiesEXT, vk::PhysicalDeviceVulkan11Properties,
++	    vk::PhysicalDeviceDriverProperties,
+ 	    vk::PhysicalDeviceSubgroupSizeControlProperties, vk::PhysicalDevicePushDescriptorProperties,
++	    vk::PhysicalDeviceExternalMemoryHostPropertiesEXT,
+ 	    vk::PhysicalDeviceMeshShaderPropertiesEXT>
+ 	    properties;
+-	auto& [properties2, float_controls, robustness2_props, properties11, subgroup_control,
+-	       push_descriptor, mesh_properties] = properties;
++	auto& [properties2, float_controls, robustness2_props, properties11, driver_props, subgroup_control,
++	       push_descriptor, external_host_props, mesh_properties] = properties;
++	if (!graphics.external_memory_host_enabled) {
++		properties.unlink<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
++	}
+ 	if (!graphics.mesh_shader_enabled) {
+ 		properties.unlink<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
+ 	}
+ 	physical_device.getProperties2(&properties2);
+ 	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
+-	graphics.physical_device_properties = properties2.properties;
+-	graphics.max_push_descriptors       = push_descriptor.maxPushDescriptors;
+-	graphics.mesh_shader_properties     = mesh_properties;
+-	LOGF("Select device: %s\n", graphics.physical_device_properties.deviceName.data());
++	graphics.physical_device_properties    = properties2.properties;
++	graphics.driver_id                     = driver_props.driverID;
++	graphics.subgroup_supported_operations = properties11.subgroupSupportedOperations;
++	graphics.host_pointer_alignment =
++	    graphics.external_memory_host_enabled && external_host_props.minImportedHostPointerAlignment > 4096
++	        ? external_host_props.minImportedHostPointerAlignment
++	        : 4096;
++	graphics.max_push_descriptors          = push_descriptor.maxPushDescriptors;
++	graphics.mesh_shader_properties        = mesh_properties;
++	LOGF("Select device: %s (vendor=0x%04x driver=%s host_align=%llu)\n",
++	     graphics.physical_device_properties.deviceName.data(),
++	     graphics.physical_device_properties.vendorID,
++	     vk::to_string(graphics.driver_id).c_str(),
++	     static_cast<unsigned long long>(graphics.host_pointer_alignment));
+ 
+ 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
+ 	graphics.subgroup_size     = properties11.subgroupSize;
+@@ -580,11 +601,24 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	    supported13.subgroupSizeControl == VK_TRUE &&
+ 	    (subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
+ 	    subgroup_control.minSubgroupSize <= 64 && subgroup_control.maxSubgroupSize >= 64;
+-
+-	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s wave64=%s\n",
++	graphics.subgroup_size_control_stages =
++	    (supported13.subgroupSizeControl == VK_TRUE &&
++	     subgroup_control.minSubgroupSize < subgroup_control.maxSubgroupSize &&
++	     subgroup_control.minSubgroupSize <= 64 && subgroup_control.maxSubgroupSize >= 64)
++	        ? subgroup_stages
++	        : vk::ShaderStageFlags {};
++	graphics.mesh_subgroup_size_control_enabled =
++	    graphics.mesh_shader_enabled &&
++	    static_cast<bool>(graphics.subgroup_size_control_stages & vk::ShaderStageFlagBits::eMeshEXT);
++	graphics.fragment_subgroup_size_control_enabled =
++	    static_cast<bool>(graphics.subgroup_size_control_stages & vk::ShaderStageFlagBits::eFragment);
++
++	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s mesh_ctrl=%s frag_ctrl=%s wave64=%s\n",
+ 	     graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
+ 	     static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
+ 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
++	     graphics.mesh_subgroup_size_control_enabled ? "true" : "false",
++	     graphics.fragment_subgroup_size_control_enabled ? "true" : "false",
+ 	     graphics.SupportsComputeWave64() ? "true" : "false");
+ 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
+ 	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
+@@ -678,7 +712,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 
+ 	auto features13                = WindowContext::RequiredVulkan13Features();
+ 	features13.robustImageAccess   = supported13.robustImageAccess;
+-	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
++	features13.subgroupSizeControl =
++	    graphics.compute_subgroup_size_control_enabled || static_cast<bool>(graphics.subgroup_size_control_stages);
+ 	if (fsr) {
+ 		device_features.shaderInt16            = supported2.features.shaderInt16;
+ 		features12.shaderFloat16               = supported12.shaderFloat16;
+@@ -800,6 +835,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	vk::Device device = nullptr;
+ 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
+ 	                     "vkCreateDevice");
++	if (graphics.amd_shader_info_enabled) {
++		graphics.fn_get_shader_info =
++		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));
++		if (graphics.fn_get_shader_info == nullptr) {
++			graphics.amd_shader_info_enabled = false;
++		}
++	}
+ 	return device;
+ }
+ 
+@@ -1117,6 +1159,13 @@ void WindowContext::CreateVulkan() {
+ 
+ 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
+ 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
++	if (KYTY_BUILD == KYTY_BUILD_RELEASE && graphic_ctx.pipeline_cache_persistent && Config::ShaderCacheEnabled()) {
++		const auto title = PipelineCacheTitleId();
++		if (!title.empty()) {
++			OpenRendererPipelineCache(graphic_ctx.device, graphic_ctx.GetPhysicalDeviceProperties(),
++			                          std::filesystem::path("_PipelineCache") / (title + ".renderer.bin"));
++		}
++	}
+ 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
+ 	EXIT_IF(graphic_ctx.queue == nullptr);
+ 	PhysicalJournal::Vulkan::Install(VULKAN_HPP_DEFAULT_DISPATCHER, static_cast<VkQueue>(graphic_ctx.queue));
+@@ -1279,6 +1328,7 @@ WindowContext::~WindowContext() {
+ 
+ 	if (graphic_ctx.device != nullptr) {
+ 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
++		CloseRendererPipelineCache(graphic_ctx.device);
+ 		graphic_ctx.DestroyAllocator();
+ 		graphic_ctx.device.destroy(nullptr);
+ 		graphic_ctx.device = nullptr;
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp
+index a0d0b25..71f8dde 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp
+@@ -94,6 +94,19 @@ uint32_t Builder::DeclareConstant(spv::Op opcode) {
+ 	return id;
+ }
+ 
++uint32_t Builder::SpecConstant(uint32_t type, uint32_t spec_id, uint32_t default_value) {
++	m_key.clear();
++	AppendOperands(m_key, spv::OpSpecConstant, type, spec_id, default_value);
++	if (const auto it = m_declaration_ids.find(m_key); it != m_declaration_ids.end()) {
++		return it->second;
++	}
++	const auto id = AllocateId();
++	AppendInstruction(m_declarations, spv::OpSpecConstant, type, id, default_value);
++	AppendInstruction(m_annotations, spv::OpDecorate, id, spv::DecorationSpecId, spec_id);
++	m_declaration_ids.emplace(m_key, id);
++	return id;
++}
++
+ uint32_t Builder::DefineGlobalVariable(uint32_t pointer_type, spv::StorageClass storage_class) {
+ 	const auto id = AllocateId();
+ 	DefineGlobalVariable(id, pointer_type, storage_class);
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.h b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.h
+index 640717a..2903d1d 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvBuilder.h
+@@ -56,6 +56,7 @@ public:
+ 		AppendOperands(m_key, opcode, type, operands...);
+ 		return DeclareConstant(opcode);
+ 	}
++	uint32_t SpecConstant(uint32_t type, uint32_t spec_id, uint32_t default_value);
+ 
+ 	uint32_t DefineGlobalVariable(uint32_t pointer_type, spv::StorageClass storage_class);
+ 	void DefineGlobalVariable(uint32_t id, uint32_t pointer_type, spv::StorageClass storage_class);
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+index 2975b7a..641dece 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+@@ -5,10 +5,17 @@
+ #include "common/stringUtils.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ 
++#include <cstdint>
++#include <span>
+ #include <vector>
+ 
+ namespace Libs::Graphics::ShaderRecompiler::Spirv {
+ 
++inline constexpr uint32_t MeshAllocationLengthSpecId = 0;
++inline constexpr uint32_t MeshAllocationBaseDwords   = 2;
++inline constexpr uint32_t MeshLayerBaseSpecId        = 1;
++inline constexpr uint32_t MeshLayerCountSpecId       = 2;
++
+ struct Profile {
+ 	bool maintenance8         = false;
+ 	bool native_float_min_max = false;
+@@ -20,6 +27,16 @@ struct Profile {
+ 	bool wave_split = false;
+ 	bool ray_query = false;
+ 	bool lds_lane_sync = true;
++	bool mesh_per_primitive_block = false;
++	bool mesh_lds_padding         = false;
++	bool mesh_layer_window        = false;
++	bool no_atomic_memory_barrier = false;
++	bool fix_pack_half_overflow   = false;
++	bool dpp_bitfield_insert      = false;
++	bool waterfall_image_query    = false;
++	bool pixel_wqm_active_lanes   = false;
++	bool subgroup_ballot          = false;
++	bool subgroup_quad            = false;
+ };
+ 
+ inline constexpr Profile DefaultProfile {};
+@@ -31,7 +48,8 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
+                                   bool           mip_stats_records     = true,
+                                   bool           ray_stats             = false);
+ 
+-[[nodiscard]] bool UsesMipStats(const IR::Program& program);
++[[nodiscard]] bool     UsesMipStats(const IR::Program& program);
++[[nodiscard]] uint32_t MeshWorkgroupBytes(std::span<const uint32_t> spirv);
+ }
+ 
+ #endif
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
+index a1c4a5b..6aea476 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
+@@ -145,6 +145,29 @@ uint32_t EmitConvertU8U32(EmitterState& state, uint32_t arg0) {
+ 	return EmitNative<spv::OpBitwiseAnd, IR::Type::U8>(state, arg0, ConstantU32(state, 0xffu));
+ }
+ 
++uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t arg0) {
++	const auto packed = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, arg0);
++	if (!state.profile.fix_pack_half_overflow) {
++		return packed;
++	}
++	const auto fix_lane = [&](uint32_t lane) {
++		const auto component = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, arg0, lane);
++		const auto bits      = Unary(state, spv::OpBitcast, TypeU32(state), component);
++		const auto magnitude = EmitAndConstant(state, bits, 0x7fffffffu);
++		const auto sign      = EmitAndConstant(
++		    state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), bits, ConstantU32(state, 16)), 0x8000u);
++		const auto overflow  = EmitLogicalAndBool(
++		    state, EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, magnitude, 0x477ff000u),
++		    EmitCompareU32Constant(state, spv::OpULessThanEqual, magnitude, 0x7f800000u));
++		const auto half = lane == 0u ? EmitAndConstant(state, packed, 0xffffu)
++		                             : Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, 16));
++		return Select(state, TypeU32(state), overflow, EmitOrU32(state, sign, ConstantU32(state, 0x7c00u)), half);
++	};
++	return EmitOrU32(state, fix_lane(0u),
++	                 Binary(state, spv::OpShiftLeftLogical, TypeU32(state), fix_lane(1u), ConstantU32(state, 16)));
++}
++
+ uint32_t EmitF32ToF16Bits(EmitterState& state, uint32_t arg0) {
+ 	const auto pair = state.builder.AllocateId();
+ 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, arg0,
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+index b847940..cd3452e 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+@@ -159,15 +159,23 @@ ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageR
+ }
+ }
+ 
+-uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
+-                             uint32_t array_index) {
+-	const auto pointer = ImageDescriptorPointer(state, resource, mip, array_index);
+-	const auto image = state.builder.AllocateId();
++uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
++                                    uint32_t array_index) {
++	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
++	const auto  image         = state.builder.AllocateId();
+ 	const auto& resource_info = state.program.info.images[resource];
+-	const auto kind = *IR::DescriptorBindingForImage(resource_info);
++	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+ 	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind).type,
+ 	                          image, pointer);
++	return image;
++}
++
++uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
++                             uint32_t array_index) {
++	const auto image = LoadUniformImageDescriptor(state, resource, mip, array_index);
+ 	if (array_index != 0u) {
++		const auto& resource_info = state.program.info.images[resource];
++		const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+ 		DecorateNonUniformDescriptor(state, image,
+ 		    IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
+ 		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+index e67337f..a488808 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+@@ -68,6 +68,10 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
+ 		const auto bits  = state.builder.AllocateId();
+ 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
+ 		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
++		if (kind == IR::StageInputKind::Layer && state.profile.mesh_layer_window) {
++			const auto base = state.builder.SpecConstant(TypeU32(state), MeshLayerBaseSpecId, 0u);
++			return EmitAddU32(state, bits, base);
++		}
+ 		return bits;
+ 	}
+ 	if (kind == IR::StageInputKind::FragCoord || kind == IR::StageInputKind::TessCoord) {
+@@ -153,7 +157,7 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
+ 	}
+ 	if (!flags.fetch_inactive) {
+ 		auto source = target.lane;
+-		if (row_shift) {
++		if (row_shift && !state.profile.dpp_bitfield_insert) {
+ 			lane   = lane != 0 ? lane : EmitSubgroupLocalInvocationId(state);
+ 			source = EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
+ 			    state, lane, source, ConstantU32(state, 0), ConstantU32(state, 4));
+@@ -496,7 +500,25 @@ uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
+ 	                          ConstantU64(state, 0x1111111111111111ull));
+ 	state.builder.AddFunction(spv::OpIMul, TypeU64(state), result, quad_bits,
+ 	                          ConstantU64(state, 15));
+-	return result;
++	if (!state.profile.pixel_wqm_active_lanes || state.program.stage != ShaderType::Pixel ||
++	    state.lane_count != 1u || !state.profile.subgroup_ballot) {
++		return result;
++	}
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
++	const auto active = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
++	    state, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
++	const auto low = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, active, 0);
++	uint32_t high = ConstantU32(state, 0);
++	if (state.program.wave_size == 64u) {
++		high = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), high, active, 1);
++	}
++	const auto active_mask = PackU64(state, low, high);
++	const auto masked      = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU64(state), masked, result, active_mask);
++	return masked;
+ }
+ 
+ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
+index 6a31ef2..0d6f11c 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
+@@ -18,6 +18,27 @@ DppTargetLane EmitDppPermTargetLane(EmitterState& state, uint32_t subid, uint32_
+ 
+ DppTargetLane EmitDppRowShiftTargetLane(EmitterState& state, uint32_t subid, uint32_t amount,
+                                         bool left) {
++	if (state.profile.dpp_bitfield_insert) {
++		const auto lane         = state.builder.AllocateId();
++		const auto lane_shifted = state.builder.AllocateId();
++		const auto valid        = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), lane, subid,
++		                          ConstantU32(state, 15));
++		if (left) {
++			state.builder.AddFunction(spv::OpIAdd, TypeU32(state), lane_shifted, lane,
++			                          ConstantU32(state, amount));
++			state.builder.AddFunction(spv::OpULessThan, TypeBool(state), valid, lane,
++			                          ConstantU32(state, 16u - amount));
++		} else {
++			state.builder.AddFunction(spv::OpISub, TypeU32(state), lane_shifted, lane,
++			                          ConstantU32(state, amount));
++			state.builder.AddFunction(spv::OpUGreaterThanEqual, TypeBool(state), valid, lane,
++			                          ConstantU32(state, amount));
++		}
++		const auto target = EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
++		    state, subid, lane_shifted, ConstantU32(state, 0), ConstantU32(state, 4));
++		return {target, valid};
++	}
+ 	const auto row          = state.builder.AllocateId();
+ 	const auto lane         = state.builder.AllocateId();
+ 	const auto lane_shifted = state.builder.AllocateId();
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+index bad7fc5..213cda6 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+@@ -327,37 +327,78 @@ uint32_t ImageTableElement(ValueEmitContext& ctx, const IR::Inst& inst,
+ 	return ImageTableSlot(state, image, key_override != 0u ? key_override : ctx.Def(handle->Arg(0)));
+ }
+ 
++template <typename EmitQuery>
++uint32_t EmitSubgroupUniformImageQuery(EmitterState& state, uint32_t resource, uint32_t mip,
++                                       uint32_t array_index, uint32_t result_type,
++                                       EmitQuery&& emit_query) {
++	if (array_index == 0u) {
++		return emit_query(LoadUniformImageDescriptor(state, resource, mip, 0u));
++	}
++	if (!state.profile.waterfall_image_query || !state.profile.subgroup_ballot) {
++		return emit_query(LoadImageDescriptor(state, resource, mip, array_index));
++	}
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
++	const auto loop   = state.builder.AllocateId();
++	const auto hit    = state.builder.AllocateId();
++	const auto cont   = state.builder.AllocateId();
++	const auto merge  = state.builder.AllocateId();
++	const auto first  = state.builder.AllocateId();
++	const auto match  = state.builder.AllocateId();
++	const auto result = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpBranch, loop);
++	EmitLabel(state, loop);
++	state.builder.AddFunction(spv::OpGroupNonUniformBroadcastFirst, TypeU32(state), first,
++	                          ConstantU32(state, spv::ScopeSubgroup), array_index);
++	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), match, array_index, first);
++	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
++	state.builder.AddFunction(spv::OpBranchConditional, match, hit, cont);
++	EmitLabel(state, hit);
++	const auto image        = LoadUniformImageDescriptor(state, resource, mip, first);
++	const auto query_result = emit_query(image);
++	state.builder.AddFunction(spv::OpBranch, merge);
++	EmitLabel(state, cont);
++	state.builder.AddFunction(spv::OpBranch, loop);
++	EmitLabel(state, merge);
++	state.builder.AddFunction(spv::OpPhi, result_type, result, query_result, hit);
++	return result;
++}
++
+ uint32_t QueryDimensions(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
+                          const IR::Inst& address, uint32_t resource, uint32_t array_index) {
+ 	const auto  dimension = ctx.state.program.info.images.at(resource).dimension;
+ 	const auto& info      = ImageDimensionInfoFor(dimension);
+-	const auto  image     = LoadImageDescriptor(ctx.state, resource, 0u, array_index);
+-	const auto  size      = ctx.state.builder.AllocateId();
+-	if (info.multisampled != 0u) {
+-		ctx.state.builder.AddFunction(spv::OpImageQuerySize,
+-		                              ImageViewSizeType(ctx.state, dimension), size, image);
+-	} else {
+-		ctx.state.builder.AddFunction(spv::OpImageQuerySizeLod,
+-		                              ImageViewSizeType(ctx.state, dimension), size, image,
+-		                              AddressU32(ctx, mem, address, 0));
+-	}
+-	uint32_t result[4] = {ConstantU32(ctx.state, 0), ConstantU32(ctx.state, 0),
+-	                      ConstantU32(ctx.state, 0), ConstantU32(ctx.state, 0)};
+-	for (uint32_t index = 0; index < info.coordinate_components; index++) {
+-		const auto component = info.one_dimensional && index != 0u ? index + 1u : index;
+-		result[index]        = ctx.state.builder.AllocateId();
+-		ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state), result[index],
+-		                              size, component);
+-	}
+-	if (info.multisampled == 0u) {
+-		result[3] = ctx.state.builder.AllocateId();
+-		ctx.state.builder.AddFunction(spv::OpImageQueryLevels, TypeU32(ctx.state), result[3],
+-		                              image);
+-	}
+-	const auto vector = ctx.state.builder.AllocateId();
+-	ctx.state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(ctx.state, 4), vector,
+-	                              result[0], result[1], result[2], result[3]);
+-	return vector;
++	const auto  lod       = info.multisampled != 0u ? 0u : AddressU32(ctx, mem, address, 0);
++	return EmitSubgroupUniformImageQuery(
++	    ctx.state, resource, 0u, array_index, TypeU32Vector(ctx.state, 4),
++	    [&](uint32_t image) {
++		    const auto size = ctx.state.builder.AllocateId();
++		    if (info.multisampled != 0u) {
++			    ctx.state.builder.AddFunction(spv::OpImageQuerySize,
++			                                  ImageViewSizeType(ctx.state, dimension), size, image);
++		    } else {
++			    ctx.state.builder.AddFunction(spv::OpImageQuerySizeLod,
++			                                  ImageViewSizeType(ctx.state, dimension), size, image,
++			                                  lod);
++		    }
++		    uint32_t result[4] = {ConstantU32(ctx.state, 0), ConstantU32(ctx.state, 0),
++		                          ConstantU32(ctx.state, 0), ConstantU32(ctx.state, 0)};
++		    for (uint32_t index = 0; index < info.coordinate_components; index++) {
++			    const auto component = info.one_dimensional && index != 0u ? index + 1u : index;
++			    result[index]        = ctx.state.builder.AllocateId();
++			    ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state),
++			                                  result[index], size, component);
++		    }
++		    if (info.multisampled == 0u) {
++			    result[3] = ctx.state.builder.AllocateId();
++			    ctx.state.builder.AddFunction(spv::OpImageQueryLevels, TypeU32(ctx.state),
++			                                  result[3], image);
++		    }
++		    const auto vector = ctx.state.builder.AllocateId();
++		    ctx.state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(ctx.state, 4),
++		                                  vector, result[0], result[1], result[2], result[3]);
++		    return vector;
++	    });
+ }
+ 
+ uint32_t PackedOffset(ValueEmitContext& ctx, IR::Value value, ImageDimension dimension,
+@@ -1371,14 +1412,16 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 				                      ctx.Arg(inst, inst.NumArgs() - 2), present);
+ 				           EmitIfCondition(state, changes, [&]() {
+ 					           (void)EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+-					           if (!SpirvLoopFuel::SkipFenceAfterUnusedAtomic(true)) {
++					           if (!state.profile.no_atomic_memory_barrier &&
++					               !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(true)) {
+ 						           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+ 					           }
+ 				           });
+ 				           return zero;
+ 			           }
+ 			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+-			           if (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(true)) {
++			           if (!state.profile.no_atomic_memory_barrier &&
++			               (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(true))) {
+ 				           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+ 			           }
+ 			           return old;
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+index ef5f969..d037490 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+@@ -41,7 +41,7 @@ uint32_t              EmitCompositeExtractU64(EmitterState& state, uint32_t arg0
+ uint32_t              EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value arg1);
+ inline constexpr auto EmitCompositeExtractU32x3 = EmitCompositeExtractU32x2;
+ inline constexpr auto EmitCompositeExtractU32x4 = EmitCompositeExtractU32x2;
+-inline constexpr auto EmitPackHalf2x16 = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32, uint32_t>;
++uint32_t              EmitPackHalf2x16(EmitterState& state, uint32_t arg0);
+ inline constexpr auto EmitPackSnorm2x16 =
+     EmitGlsl<GLSLstd450PackSnorm2x16, IR::Type::U32, uint32_t>;
+ inline constexpr auto EmitPackUnorm2x16 =
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index a8f6123..50baac2 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -255,6 +255,7 @@ struct EmitterState {
+ 	uint32_t                   mesh_primitive_data                   = 0;
+ 	uint32_t                   mesh_primitives                       = 0;
+ 	uint32_t                   mesh_cull                             = 0;
++	uint32_t                   mesh_per_primitive                    = 0;
+ 	uint32_t                   mesh_payload                          = 0;
+ 	uint32_t                   entry_label                           = 0;
+ 	uint32_t                   current_label                         = 0;
+@@ -473,6 +474,9 @@ uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t
+ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
+                              uint32_t array_index = 0);
+ 
++uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
++                                    uint32_t array_index = 0);
++
+ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0);
+ 
+ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id,
+@@ -607,7 +611,7 @@ uint32_t EncodePackedColorComponent(EmitterState& state, const Format::BufferFor
+ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
+ 
+ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
+-                             uint32_t scope);
++                             uint32_t scope, uint32_t semantics = spv::MemorySemanticsMaskNone);
+ 
+ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+ 
+@@ -799,7 +803,16 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
+ template <typename Fn>
+ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired,
+                       bool emit_barrier = true) {
+-	const auto scope     = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
++	const auto scope = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
++	const bool amd_semantics = state.profile.no_atomic_memory_barrier;
++	const bool workgroup_lds =
++	    amd_semantics && kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
++	const auto equal_semantics =
++	    workgroup_lds ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
++	                  : spv::MemorySemanticsMaskNone;
++	const auto unequal_semantics =
++	    workgroup_lds ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
++	                  : spv::MemorySemanticsMaskNone;
+ 	const auto preheader = state.builder.AllocateId();
+ 	const auto header    = state.builder.AllocateId();
+ 	const auto cont      = state.builder.AllocateId();
+@@ -809,9 +822,16 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
+ 	const auto exchanged = state.builder.AllocateId();
+ 	state.builder.AddFunction(spv::OpBranch, preheader);
+ 	EmitLabel(state, preheader);
+-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
+-	                          ConstantU32(state, scope),
+-	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
++	if (workgroup_lds) {
++		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), initial, pointer,
++		                          ConstantU32(state, scope),
++		                          ConstantU32(state, spv::MemorySemanticsMaskNone),
++		                          ConstantU32(state, 0));
++	} else {
++		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
++		                          ConstantU32(state, scope),
++		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
++	}
+ 	state.builder.AddFunction(spv::OpBranch, header);
+ 	EmitLabel(state, header);
+ 	state.builder.AddFunction(spv::OpPhi, TypeU32(state), observed, initial, preheader, exchanged,
+@@ -819,8 +839,8 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
+ 	const auto next = desired(observed);
+ 	state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), exchanged, pointer,
+ 	                          ConstantU32(state, scope),
+-	                          ConstantU32(state, spv::MemorySemanticsMaskNone),
+-	                          ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);
++	                          ConstantU32(state, equal_semantics),
++	                          ConstantU32(state, unequal_semantics), next, observed);
+ 	const auto success = state.builder.AllocateId();
+ 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), success, exchanged, observed);
+ 	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+@@ -828,7 +848,7 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
+ 	EmitLabel(state, cont);
+ 	state.builder.AddFunction(spv::OpBranch, header);
+ 	EmitLabel(state, merge);
+-	if (emit_barrier) {
++	if (emit_barrier && !amd_semantics) {
+ 		EmitAtomicMemoryBarrier(state, kind);
+ 	}
+ 	return observed;
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 2884ee2..3361a7b 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1541,7 +1541,8 @@ uint32_t AtomicIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 				const auto pointer = state.builder.AllocateId();
+ 				state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+ 				const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+-				if (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(false)) {
++				if (!state.profile.no_atomic_memory_barrier &&
++				    (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(false))) {
+ 					EmitAtomicMemoryBarrier(state, IR::ResourceKind::IndirectBuffer);
+ 				}
+ 				RecordBdaWrite(state, BdaPageIndex(state, aligned));
+@@ -1699,10 +1700,13 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
+ 	const auto pointer = EmitStorageBufferElementPointer(
+ 	    state, wide, index, TypeStorageBufferElementPointer(state, 64));
+ 	const auto snapshot = state.builder.AllocateId();
++	const auto load_semantics =
++	    state.profile.no_atomic_memory_barrier
++	        ? spv::MemorySemanticsMaskNone
++	        : (spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask);
+ 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
+ 	                          ConstantU32(state, spv::ScopeDevice),
+-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
+-	                                                 spv::MemorySemanticsUniformMemoryMask));
++	                          ConstantU32(state, load_semantics));
+ 	const std::array<uint32_t, 4> words {
+ 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
+ 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
+@@ -1846,9 +1850,12 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
+ 	const auto high    = Unary(state, spv::OpUConvert, TypeU64(state), ExtractU32(state, composite, 1u));
+ 	const auto value   = Binary(state, spv::OpBitwiseOr, TypeU64(state), low,
+ 	                            Binary(state, spv::OpShiftLeftLogical, TypeU64(state), high, ConstantU32(state, 32)));
++	const auto store_semantics =
++	    state.profile.no_atomic_memory_barrier
++	        ? spv::MemorySemanticsMaskNone
++	        : (spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask);
+ 	state.builder.AddFunction(spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice),
+-	                          ConstantU32(state, spv::MemorySemanticsReleaseMask |
+-	                                                 spv::MemorySemanticsUniformMemoryMask),
++	                          ConstantU32(state, store_semantics),
+ 	                          value);
+ 	state.builder.AddFunction(spv::OpBranch, merge);
+ 	EmitLabel(state, scalar_label);
+@@ -2611,6 +2618,15 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
+ 		const auto scope =
+ 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
++		if (ctx.state.profile.no_atomic_memory_barrier) {
++			const bool workgroup_lds =
++			    mem.kind == IR::ResourceKind::Lds && ctx.state.lds_storage_class == spv::StorageClassWorkgroup;
++			const auto semantics =
++			    workgroup_lds
++			        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
++			        : spv::MemorySemanticsMaskNone;
++			return EmitAtomicOperation(ctx, inst, pointer, scope, semantics);
++		}
+ 		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
+ 		if (mem.kind == IR::ResourceKind::Lds
+ 		        ? (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedLdsAtomic())
+@@ -2637,9 +2653,10 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 			        const auto pointer = EmitStorageBufferElementPointer(
+ 			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
+ 			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+-			        if (mem.kind == IR::ResourceKind::Lds
+-			                ? (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedLdsAtomic())
+-			                : (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(false))) {
++			        if (!state.profile.no_atomic_memory_barrier &&
++			            (mem.kind == IR::ResourceKind::Lds
++			                 ? (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedLdsAtomic())
++			                 : (inst.HasUses() || !SpirvLoopFuel::SkipFenceAfterUnusedAtomic(false)))) {
+ 				        EmitAtomicMemoryBarrier(state, mem.kind);
+ 			        }
+ 			        return old;
+@@ -2673,16 +2690,26 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 		const auto old = state.builder.AllocateId();
+ 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
+ 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
+-		const auto acquire_release =
+-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
++		const bool workgroup_lds = state.lds_storage_class == spv::StorageClassWorkgroup;
++		const auto equal_semantics = ConstantU32(
++		    state, state.profile.no_atomic_memory_barrier
++		               ? (workgroup_lds
++		                      ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
++		                      : spv::MemorySemanticsMaskNone)
++		               : (spv::MemorySemanticsAcquireReleaseMask | semantics));
++		const auto unequal_semantics = ConstantU32(
++		    state, state.profile.no_atomic_memory_barrier
++		               ? (workgroup_lds
++		                      ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
++		                      : spv::MemorySemanticsMaskNone)
++		               : (spv::MemorySemanticsAcquireMask | semantics));
+ 		if (opcode == spv::OpAtomicCompareExchange) {
+ 			state.builder.AddFunction(
+-			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
+-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
++			    opcode, TypeU64(state), old, pointer, scope, equal_semantics, unequal_semantics,
+ 			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
+ 		} else {
+ 			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
+-			                          acquire_release, ctx.Arg(inst, 1));
++			                          equal_semantics, ctx.Arg(inst, 1));
+ 		}
+ 		return old;
+ 	};
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index f396011..01982e6 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -840,7 +840,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode) {
+ }
+ 
+ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
+-                             uint32_t scope) {
++                             uint32_t scope, uint32_t semantics) {
+ 	const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
+ 	const auto old    = ctx.state.builder.AllocateId();
+ 	const bool wide   = inst.GetType() == IR::Type::U64;
+@@ -851,15 +851,21 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
+ 		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
+ 			std::swap(desired, comparator);
+ 		}
++		const auto unequal_semantics =
++		    (semantics & spv::MemorySemanticsAcquireReleaseMask) != 0
++		        ? (semantics & ~spv::MemorySemanticsAcquireReleaseMask) |
++		              spv::MemorySemanticsAcquireMask
++		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
++		                                                              : semantics);
+ 		ctx.state.builder.AddFunction(
+ 		    spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
+-		    ConstantU32(ctx.state, scope), ConstantU32(ctx.state, spv::MemorySemanticsMaskNone),
+-		    ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), desired, comparator);
++		    ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
++		    ConstantU32(ctx.state, unequal_semantics), desired, comparator);
+ 	} else {
+ 		const auto value = ctx.Arg(inst, inst.NumArgs() - 2);
+ 		ctx.state.builder.AddFunction(opcode, type, old, pointer,
+ 		                              ConstantU32(ctx.state, scope),
+-		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), value);
++		                              ConstantU32(ctx.state, semantics), value);
+ 	}
+ 	return old;
+ }
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMesh.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMesh.cpp
+index 083e901..41d047e 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMesh.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMesh.cpp
+@@ -1,5 +1,9 @@
+ #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+ 
++#include <limits>
++#include <unordered_map>
++#include <unordered_set>
++
+ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
+ namespace {
+ 
+@@ -63,65 +67,143 @@ uint32_t MeshPrimitiveType(EmitterState& state) {
+ 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
+ }
+ 
++uint32_t MeshPerPrimitiveType(EmitterState& state, bool has_layer) {
++	if (has_layer) {
++		return state.builder.DecoratedType(
++		    spv::OpTypeStruct,
++		    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInCullPrimitiveEXT}},
++		     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
++		     {spv::OpMemberDecorate, {1, spv::DecorationBuiltIn, spv::BuiltInLayer}},
++		     {spv::OpMemberDecorate, {1, spv::DecorationPerPrimitiveEXT}},
++		     {spv::OpDecorate, {spv::DecorationBlock}}},
++		    TypeBool(state), TypeU32(state));
++	}
++	return state.builder.DecoratedType(
++	    spv::OpTypeStruct,
++	    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInCullPrimitiveEXT}},
++	     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
++	     {spv::OpDecorate, {spv::DecorationBlock}}},
++	    TypeBool(state));
++}
++
++uint32_t MeshPrimitiveMember(EmitterState& state, uint32_t type, uint32_t index, uint32_t member) {
++	const auto pointer = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, type),
++	                          pointer, state.mesh_per_primitive, index, ConstantU32(state, member));
++	return pointer;
++}
++
++uint32_t MeshAllocationArray(EmitterState& state) {
++	if (!state.profile.mesh_lds_padding) {
++		return MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
++	}
++	const auto length = state.builder.SpecConstant(TypeU32(state), MeshAllocationLengthSpecId,
++	                                               MeshAllocationBaseDwords);
++	if (UseExplicitWorkgroupLayout(state)) {
++		if (state.mesh_workgroup_offset == 0u) {
++			state.mesh_workgroup_offset = std::max(LdsDwordCount(state), 1u) * 4u;
++		}
++		const auto array = state.builder.DecoratedType(
++		    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}}, TypeU32(state),
++		    length);
++		const auto block = state.builder.DecoratedType(
++		    spv::OpTypeStruct,
++		    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, state.mesh_workgroup_offset}},
++		     {spv::OpDecorate, {spv::DecorationBlock}}},
++		    array);
++		state.mesh_workgroup_offset += MeshAllocationBaseDwords * 4u;
++		const auto variable = state.builder.DefineGlobalVariable(
++		    TypePointer(state, spv::StorageClassWorkgroup, block), spv::StorageClassWorkgroup);
++		state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
++		return variable;
++	}
++	const auto array = state.builder.Type(spv::OpTypeArray, TypeU32(state), length);
++	return state.builder.DefineGlobalVariable(
++	    TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
++}
++
+ }
+ 
+ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
+                        uint32_t cull_distance_count) {
+ 	const auto& mesh = state.input_info.vertex->mesh;
++	const bool  per_primitive_block = state.profile.mesh_per_primitive_block;
++	if (per_primitive_block) {
++		const bool has_layer = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
++			return output.kind == IR::StageOutputKind::Layer;
++		});
++		const auto per_primitive = MeshPerPrimitiveType(state, has_layer);
++		state.builder.AddName(per_primitive, "gl_MeshPerPrimitiveEXT");
++		state.mesh_per_primitive =
++		    MeshArray(state, spv::StorageClassOutput, per_primitive, mesh.max_primitives);
++		state.builder.AddName(state.mesh_per_primitive, "gl_MeshPrimitivesEXT");
++	}
+ 	for (auto& output: state.outputs) {
+-		const auto type = MeshOutputType(state, output.kind);
+-		const bool clip = output.kind == IR::StageOutputKind::ClipDistance;
+-		const bool cull = output.kind == IR::StageOutputKind::CullDistance;
+-		auto& variable = clip ? state.clip_distance_variable
+-		                 : cull ? state.cull_distance_variable : output.variable_id;
+-		if (variable == 0) {
+-			const auto element_type = clip || cull
+-			                              ? state.builder.Type(spv::OpTypeArray, type,
+-			                                                   ConstantU32(state, clip ? clip_distance_count
+-			                                                                           : cull_distance_count))
+-			                              : type;
+-			variable = MeshArray(state, spv::StorageClassOutput, element_type,
+-			                     output.kind == IR::StageOutputKind::Layer ? mesh.max_primitives
+-			                                                             : mesh.max_vertices);
+-			state.interface_variables.push_back(variable);
+-			state.builder.AddName(variable, output.debug_name.c_str());
+-			if (output.kind == IR::StageOutputKind::Parameter) {
+-				state.builder.AddAnnotation(spv::OpDecorate, variable,
+-				                            spv::DecorationLocation, output.location);
+-			} else {
+-				const auto builtin = clip ? spv::BuiltInClipDistance
+-				                     : cull ? spv::BuiltInCullDistance
+-				                     : output.kind == IR::StageOutputKind::Layer ? spv::BuiltInLayer
+-				                                                                 : spv::BuiltInPosition;
+-				state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, builtin);
+-			}
+-			if (output.kind == IR::StageOutputKind::Layer) {
+-				state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationPerPrimitiveEXT);
++		const auto type  = MeshOutputType(state, output.kind);
++		const bool clip  = output.kind == IR::StageOutputKind::ClipDistance;
++		const bool cull  = output.kind == IR::StageOutputKind::CullDistance;
++		const bool layer = output.kind == IR::StageOutputKind::Layer;
++		if (per_primitive_block && layer) {
++			output.variable_id = state.mesh_per_primitive;
++		} else {
++			auto& variable = clip ? state.clip_distance_variable
++			                 : cull ? state.cull_distance_variable : output.variable_id;
++			if (variable == 0) {
++				const auto element_type =
++				    clip || cull
++				        ? state.builder.Type(spv::OpTypeArray, type,
++				                             ConstantU32(state, clip ? clip_distance_count
++				                                                     : cull_distance_count))
++				        : type;
++				variable = MeshArray(state, spv::StorageClassOutput, element_type,
++				                     layer ? mesh.max_primitives : mesh.max_vertices);
++				state.interface_variables.push_back(variable);
++				state.builder.AddName(variable, output.debug_name.c_str());
++				if (output.kind == IR::StageOutputKind::Parameter) {
++					state.builder.AddAnnotation(spv::OpDecorate, variable,
++					                            spv::DecorationLocation, output.location);
++				} else {
++					const auto builtin = clip ? spv::BuiltInClipDistance
++					                     : cull ? spv::BuiltInCullDistance
++					                     : layer ? spv::BuiltInLayer
++					                             : spv::BuiltInPosition;
++					state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
++					                            builtin);
++				}
++				if (layer) {
++					state.builder.AddAnnotation(spv::OpDecorate, variable,
++					                            spv::DecorationPerPrimitiveEXT);
++				}
+ 			}
++			output.variable_id = variable;
+ 		}
+-		output.variable_id = variable;
+-		const bool shared = output.kind == IR::StageOutputKind::Layer;
+ 		output.mesh_data_variable =
+-		    MeshArray(state, shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
+-		              shared ? mesh.max_vertices : state.lane_count);
++		    MeshArray(state, layer ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
++		              layer ? mesh.max_vertices : state.lane_count);
+ 	}
+-	state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
++	state.mesh_allocation = MeshAllocationArray(state);
+ 	state.mesh_primitive_data =
+ 	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+ 	state.mesh_primitives = MeshArray(state, spv::StorageClassOutput, MeshPrimitiveType(state),
+ 	                                  mesh.max_primitives);
+-	state.mesh_cull =
+-	    MeshArray(state, spv::StorageClassOutput, TypeBool(state), mesh.max_primitives);
+ 	state.interface_variables.push_back(state.mesh_primitives);
+-	state.interface_variables.push_back(state.mesh_cull);
++	if (per_primitive_block) {
++		state.interface_variables.push_back(state.mesh_per_primitive);
++	} else {
++		state.mesh_cull =
++		    MeshArray(state, spv::StorageClassOutput, TypeBool(state), mesh.max_primitives);
++		state.interface_variables.push_back(state.mesh_cull);
++	}
+ 	constexpr spv::BuiltIn indices[] = {spv::BuiltInPrimitivePointIndicesEXT,
+ 	                                    spv::BuiltInPrimitiveLineIndicesEXT,
+ 	                                    spv::BuiltInPrimitiveTriangleIndicesEXT};
+ 	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_primitives, spv::DecorationBuiltIn,
+ 	                            indices[mesh.output_primitive_size - 1u]);
+-	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_cull, spv::DecorationBuiltIn,
+-	                            spv::BuiltInCullPrimitiveEXT);
+-	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_cull, spv::DecorationPerPrimitiveEXT);
++	if (!per_primitive_block) {
++		state.builder.AddAnnotation(spv::OpDecorate, state.mesh_cull, spv::DecorationBuiltIn,
++		                            spv::BuiltInCullPrimitiveEXT);
++		state.builder.AddAnnotation(spv::OpDecorate, state.mesh_cull, spv::DecorationPerPrimitiveEXT);
++	}
+ }
+ 
+ uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index) {
+@@ -234,10 +316,16 @@ void EmitMeshEntryPoint(EmitterState& state) {
+ 			const auto culled = state.builder.AllocateId();
+ 			state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), culled, null_bit,
+ 			                          ConstantU32(state, 0));
+-			state.builder.AddFunction(spv::OpStore,
+-			                          MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
+-			                                      TypeBool(state), index),
+-			                          culled);
++			auto decision = culled;
++			if (!state.profile.mesh_layer_window) {
++				state.builder.AddFunction(
++				    spv::OpStore,
++				    state.profile.mesh_per_primitive_block
++				        ? MeshPrimitiveMember(state, TypeBool(state), index, 0)
++				        : MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
++				                      TypeBool(state), index),
++				    decision);
++			}
+ 			for (const auto& output: state.outputs) {
+ 				if (output.kind != IR::StageOutputKind::Layer) {
+ 					continue;
+@@ -245,9 +333,48 @@ void EmitMeshEntryPoint(EmitterState& state) {
+ 				const auto layer = MeshLoad(state, output.mesh_data_variable,
+ 				                            spv::StorageClassWorkgroup, TypeU32(state),
+ 				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
+-				const auto pointer = MeshElement(state, output.variable_id, spv::StorageClassOutput,
+-				                                 TypeU32(state), index);
+-				state.builder.AddFunction(spv::OpStore, pointer, layer);
++				uint32_t out_layer = layer;
++				if (state.profile.mesh_layer_window) {
++					const auto base =
++					    state.builder.SpecConstant(TypeU32(state), MeshLayerBaseSpecId, 0u);
++					const auto count =
++					    state.builder.SpecConstant(TypeU32(state), MeshLayerCountSpecId, 0u);
++					const auto relative   = EmitBinaryU32(state, spv::OpISub, layer, base);
++					const auto unwindowed = state.builder.AllocateId();
++					const auto in_range   = state.builder.AllocateId();
++					const auto inside     = state.builder.AllocateId();
++					const auto outside    = state.builder.AllocateId();
++					const auto selected   = state.builder.AllocateId();
++					const auto discarded  = state.builder.AllocateId();
++					state.builder.AddFunction(spv::OpIEqual, TypeBool(state), unwindowed, count,
++					                          ConstantU32(state, 0));
++					state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_range, relative,
++					                          count);
++					state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), inside, unwindowed,
++					                          in_range);
++					state.builder.AddFunction(spv::OpLogicalNot, TypeBool(state), outside, inside);
++					state.builder.AddFunction(spv::OpSelect, TypeU32(state), selected, inside, relative,
++					                          ConstantU32(state, 0));
++					state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), discarded, decision,
++					                          outside);
++					decision  = discarded;
++					out_layer = selected;
++				}
++				const auto pointer =
++				    state.profile.mesh_per_primitive_block
++				        ? MeshPrimitiveMember(state, TypeU32(state), index, 1)
++				        : MeshElement(state, output.variable_id, spv::StorageClassOutput,
++				                      TypeU32(state), index);
++				state.builder.AddFunction(spv::OpStore, pointer, out_layer);
++			}
++			if (state.profile.mesh_layer_window) {
++				state.builder.AddFunction(
++				    spv::OpStore,
++				    state.profile.mesh_per_primitive_block
++				        ? MeshPrimitiveMember(state, TypeBool(state), index, 0)
++				        : MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
++				                      TypeBool(state), index),
++				    decision);
+ 			}
+ 		});
+ 	}
+@@ -258,4 +385,94 @@ void EmitMeshEntryPoint(EmitterState& state) {
+ 
+ }
+ 
++namespace Libs::Graphics::ShaderRecompiler::Spirv {
++
++uint32_t MeshWorkgroupBytes(std::span<const uint32_t> spirv) {
++	if (spirv.size() < 5u || spirv[0] != spv::MagicNumber) {
++		return 0;
++	}
++	std::unordered_set<uint32_t>           aliased;
++	std::unordered_map<uint32_t, uint64_t> array_strides;
++	std::unordered_map<uint64_t, uint64_t> member_offsets;
++	std::unordered_map<uint32_t, uint64_t> constants;
++	std::unordered_map<uint32_t, uint64_t> type_sizes;
++	std::unordered_map<uint32_t, uint32_t> workgroup_pointer_elem;
++	uint64_t                               total       = 0;
++	uint64_t                               aliased_max = 0;
++	for (size_t at = 5; at < spirv.size();) {
++		const uint32_t count = spirv[at] >> spv::WordCountShift;
++		if (count == 0 || at + count > spirv.size()) {
++			break;
++		}
++		const auto opcode = static_cast<spv::Op>(spirv[at] & spv::OpCodeMask);
++		if (opcode == spv::OpDecorate && count >= 3u) {
++			const auto deco = static_cast<spv::Decoration>(spirv[at + 2u]);
++			if (deco == spv::DecorationAliased) {
++				aliased.insert(spirv[at + 1u]);
++			} else if (deco == spv::DecorationArrayStride && count >= 4u) {
++				array_strides[spirv[at + 1u]] = spirv[at + 3u];
++			}
++		} else if (opcode == spv::OpMemberDecorate && count >= 5u &&
++		           static_cast<spv::Decoration>(spirv[at + 3u]) == spv::DecorationOffset) {
++			const uint64_t key = (static_cast<uint64_t>(spirv[at + 1u]) << 32u) | spirv[at + 2u];
++			member_offsets[key] = spirv[at + 4u];
++		} else if ((opcode == spv::OpConstant || opcode == spv::OpSpecConstant) && count == 4u) {
++			constants[spirv[at + 2u]] = spirv[at + 3u];
++		} else if (opcode == spv::OpTypeBool && count >= 2u) {
++			type_sizes[spirv[at + 1u]] = 4u;
++		} else if ((opcode == spv::OpTypeInt || opcode == spv::OpTypeFloat) && count >= 3u) {
++			type_sizes[spirv[at + 1u]] = std::max<uint64_t>(spirv[at + 2u] / 8u, 1u);
++		} else if (opcode == spv::OpTypeVector && count >= 4u) {
++			if (const auto it = type_sizes.find(spirv[at + 2u]); it != type_sizes.end()) {
++				type_sizes[spirv[at + 1u]] = it->second * spirv[at + 3u];
++			}
++		} else if (opcode == spv::OpTypeArray && count >= 4u) {
++			const auto elem = type_sizes.find(spirv[at + 2u]);
++			const auto len  = constants.find(spirv[at + 3u]);
++			if (elem != type_sizes.end() && len != constants.end()) {
++				const auto     stride_it = array_strides.find(spirv[at + 1u]);
++				const uint64_t stride    = stride_it != array_strides.end() ? stride_it->second : elem->second;
++				type_sizes[spirv[at + 1u]] = stride * len->second;
++			}
++		} else if (opcode == spv::OpTypeStruct && count >= 2u) {
++			uint64_t sum        = 0;
++			uint64_t end        = 0;
++			bool     has_offset = false;
++			for (uint32_t i = 2u; i < count; i++) {
++				const auto it = type_sizes.find(spirv[at + i]);
++				if (it == type_sizes.end()) {
++					continue;
++				}
++				const uint64_t key = (static_cast<uint64_t>(spirv[at + 1u]) << 32u) | (i - 2u);
++				if (const auto off = member_offsets.find(key); off != member_offsets.end()) {
++					has_offset = true;
++					end        = std::max(end, off->second + it->second);
++				}
++				sum += it->second;
++			}
++			type_sizes[spirv[at + 1u]] = has_offset ? end : sum;
++		} else if (opcode == spv::OpTypePointer && count >= 4u &&
++		           static_cast<spv::StorageClass>(spirv[at + 2u]) == spv::StorageClassWorkgroup) {
++			workgroup_pointer_elem[spirv[at + 1u]] = spirv[at + 3u];
++		} else if (opcode == spv::OpVariable && count >= 4u &&
++		           static_cast<spv::StorageClass>(spirv[at + 3u]) == spv::StorageClassWorkgroup) {
++			if (const auto ptr = workgroup_pointer_elem.find(spirv[at + 1u]);
++			    ptr != workgroup_pointer_elem.end()) {
++				if (const auto sz = type_sizes.find(ptr->second); sz != type_sizes.end()) {
++					if (aliased.contains(spirv[at + 2u])) {
++						aliased_max = std::max(aliased_max, sz->second);
++					} else {
++						total += sz->second;
++					}
++				}
++			}
++		}
++		at += count;
++	}
++	return static_cast<uint32_t>(
++	    std::min<uint64_t>(total + aliased_max, std::numeric_limits<uint32_t>::max()));
++}
++
++}
++
+ // Saros-Recomp modified this file for the November 30, 2026 Windows performance profiles.
+diff --git a/core/kyty/graphics/shader/recompiler/ir/Serialize.h b/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+index d1a846f..a99cf11 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/Serialize.h
++++ b/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+@@ -181,7 +181,7 @@ KYTY_IO_FIELDS(BdaReadWord, a, b)
+ KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
+ KYTY_IO_FIELDS(BdaReadPlan, a, b)
+ KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i, j, k)
+-KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j)
++KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
+ #if defined(ANYPS5_KYTY)
+ KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i, j)
+ #else
+diff --git a/core/kyty/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp b/core/kyty/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+index 5a76533..fd2af91 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
++++ b/core/kyty/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+@@ -1083,8 +1083,9 @@ private:
+ 				if (inst->dst.kind != Decoder::OperandKind::Vgpr || inst->dst.reg > vgpr ||
+ 				    vgpr >= inst->dst.reg + width) continue;
+ 				if (inst->opcode != Decoder::Opcode::V_WRITELANE_B32 || inst->dst.reg != vgpr ||
+-				    !constant(inst->src1) || inst->src0.kind != Decoder::OperandKind::Sgpr) return {};
++				    !constant(inst->src1)) return {};
+ 				if (inst->src1.value % m_program.wave_size != read_lane) continue;
++				if (inst->src0.kind != Decoder::OperandKind::Sgpr) return {};
+ 				if (spill != nullptr && spill != &*inst) return {};
+ 				spill   = &*inst;
+ 				written = true;

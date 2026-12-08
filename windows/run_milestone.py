@@ -107,6 +107,8 @@ def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=Fa
     text = settings(original.read_text(encoding="utf-8-sig") if original.exists() else "", groups, video)
     directory.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANYPS5_", "APS5_", "KYTY_", "SAROS_"))}
+    if os.environ.get("ANYPS5_LANGUAGE", "").strip():
+        env["ANYPS5_LANGUAGE"] = os.environ["ANYPS5_LANGUAGE"].strip()
     env.update(json.loads((HERE / "30fps-environment.json").read_text(encoding="utf-8")))
     env["ANYPS5_SHADER_CACHE_DIR"] = str(play / "shader_cache")
     if profile:
