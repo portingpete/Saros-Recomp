@@ -5,5 +5,6 @@ windows/experiments/optical-flow/*.patch -text -whitespace
 windows/experiments/native-uploads/*.patch -text -whitespace
 windows/experiments/renderer-nov27/*.patch -text -whitespace
 windows/experiments/renderer-nov30/*.patch -text -whitespace
+windows/experiments/pc-kit-rc3/*.patch -text -whitespace
 windows/drop_in/pc-videoout.patch -text -whitespace
 windows/drop_in/pc-renderer-amd-cache.patch -text -whitespace

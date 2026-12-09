@@ -14,11 +14,13 @@ The benchmark runner reads the last published average from GitHub and checks the
 
 ## Play on Windows
 
-1. Extract the entire [Windows release candidate](https://github.com/portingpete/Saros-Recomp/releases/download/v0.4.0-rc2/Saros-Windows.zip). For the fastest setup, use the same NTFS drive as your game.
+1. Extract the entire [Saros PC Kit v0.4.0 RC3 for Windows](https://github.com/portingpete/Saros-Recomp/releases/download/v0.4.0-rc3/Saros-Windows.zip). For the fastest setup, use the same NTFS drive as your game.
 2. Open **Play Saros.exe**. Choose the folder containing `eboot.bin` or select your `.zar` archive. Use your decrypted PPSA07631 version `01.000.000` or `01.005.002` dump. Dragging game files onto the launcher preselects them.
 3. Choose **Performance**, **Fast**, **Fast · reduced detail**, or **Classic**, then click **Play**. At 720p the launcher selects Classic. Hold **Enter** on the first two welcome screens and use **WASD** to move.
 
 The kit builds 41 Windows images from your game files. Saves live under `play/_sd` in the selected installation. To resume a prior drop-in installation, choose its folder containing `source.json` under **Installation and saves**. [Archive requirements](windows/drop_in/README.md) · [Previous stable download](https://github.com/portingpete/Saros-Recomp/releases/tag/v0.3.0-windows-drop-in)
+
+RC3 includes the December 8 renderer and host updates, the AMD compatibility fixes, and the launcher support for both documented game versions. The portable renderer translates shader programs from your own game files. [RC3 source, build instructions and known issue](windows/experiments/pc-kit-rc3/README.md)
 
 ## Native 1440p benchmarks
 

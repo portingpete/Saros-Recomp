@@ -1,0 +1,3684 @@
+diff --git a/commands.json b/commands.json
+index 007c3d8..6b75b0c 100644
+--- a/commands.json
++++ b/commands.json
+@@ -507,6 +507,32 @@
+         "{src}/core/libs/prx/libc/include/HostStandardStreams.hpp",
+         "-fzero-init-padding-bits=all"
+       ]
++    },
++    {
++      "source": "core/libs/prx/libSceVideoOut/src/GameUi.cpp",
++      "object": "GameUi.cpp.obj",
++      "flags": [
++        "-DANYPS5_KYTY=1",
++        "-DAPS5_ENABLE_TIMING_LOG=0",
++        "-DlibSceVideoOut_EXPORTS",
++        "-I{src}/core/libs",
++        "-I{src}/3rdparty/SDL2/include",
++        "-I{src}/3rdparty/Vulkan-Headers/include",
++        "-I{sdk}/core/libs/prx/libSceAgcDriver/generated",
++        "-I{sdk}/core/libs/prx/libc/run_report_generated",
++        "-I{src}/core/Decoder/Png/include",
++        "-I{sdk}/3rdparty/SDL2/include",
++        "-I{sdk}/3rdparty/SDL2/include/SDL2",
++        "-I{sdk}/3rdparty/SDL2/include-config-release/SDL2",
++        "-O3",
++        "-DNDEBUG",
++        "-std=c++20",
++        "-mno-red-zone",
++        "-fno-asynchronous-unwind-tables",
++        "-include",
++        "{src}/core/libs/prx/libc/include/HostStandardStreams.hpp",
++        "-fzero-init-padding-bits=all"
++      ]
+     }
+   ],
+   "link": [
+@@ -530,6 +556,7 @@
+     "DisplayWindow.cpp.obj",
+     "HostFullscreen.cpp.obj",
+     "PadInput.cpp.obj",
++    "GameUi.cpp.obj",
+     "PadStatusSdl.cpp.obj",
+     "Telemetry.cpp.obj",
+     "MouseInput.cpp.obj",
+diff --git a/src/core/libs/prx/libSceVideoOut/include/FlipPacing.hpp b/src/core/libs/prx/libSceVideoOut/include/FlipPacing.hpp
+new file mode 100644
+index 0000000..31f9e12
+--- /dev/null
++++ b/src/core/libs/prx/libSceVideoOut/include/FlipPacing.hpp
+@@ -0,0 +1,168 @@
++#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_FLIPPACING_HPP
++#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_FLIPPACING_HPP
++
++// Saros PC Kit, 2026-12-08: even presentation of finished frames.
++//
++// A finished frame used to be shown the moment the GPU completed it. The game steps its world by a steady amount each
++// frame, but the time a frame needs on its way through the renderer and the GPU varies by a millisecond or two, so
++// the picture advanced in even steps at uneven moments. FlipPacer holds each finished frame for a short, self-tuning
++// lead (about twice the measured arrival jitter, never more than a few milliseconds) and shows it one frame step after
++// the previous one. The step is the game's own time step for that frame when the caller knows it, otherwise the
++// running average of the arrival intervals. A frame that arrives after its moment is shown at once.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace VideoOutPacing {
++
++class FlipPacer {
++public:
++    using Nanos = std::int64_t;
++
++    struct Settings {
++        Nanos minLead = 250'000;          // smallest lead the pacer aims for
++        Nanos maxLead = 3'000'000;        // largest lead it aims for
++        Nanos longestHold = 4'000'000;    // a frame is never held longer than this
++        Nanos restartGap = 100'000'000;   // an arrival this long after the last one starts the pacing over
++        Nanos firstPeriod = 8'333'333;    // period assumed before any arrivals were measured
++        int leadJitters = 2;              // aimed lead in mean absolute deviations of the arrival interval
++    };
++
++    struct Decision {
++        Nanos present = 0;   // when to show the frame (never before `now`)
++        Nanos period = 0;    // running average of the arrival interval
++        Nanos lead = 0;      // lead the pacer aims for
++        bool late = false;   // the frame arrived after its moment and is shown at once
++    };
++
++    FlipPacer() = default;
++    explicit FlipPacer(const Settings& chosen) : settings(chosen) {}
++
++    void Reset() { started = false; }
++
++    // now: the frame is ready to be shown. step: the game's time step of this frame in ns, 0 when unknown.
++    Decision Schedule(Nanos now, Nanos step) {
++        if (!started || now < lastArrival || now - lastArrival > settings.restartGap) {
++            if (period <= 0) period = settings.firstPeriod;
++            started = true;
++            lastArrival = lastPresent = now;
++            correction = 0;
++            return {now, period, aimedLead(), true};
++        }
++        const Nanos interval = now - lastArrival;
++        lastArrival = now;
++        // One outlier moves the averages little: the interval counts as at most half a period off.
++        const Nanos bounded = std::clamp(interval, period / 2, period + period / 2);
++        const Nanos deviation = bounded > period ? bounded - period : period - bounded;
++        period += (bounded - period) / 16;
++        jitter += (deviation - jitter) / 16;
++
++        const bool stepKnown = step >= period - period / 3 && step <= period + period / 2;
++        const Nanos base = stepKnown ? step : period;
++        const Nanos slot = lastPresent + base - correction;
++        Decision decision{std::max(now, std::min(slot, now + settings.longestHold)), period, aimedLead(), now >= slot};
++
++        // Steer the lead of the following frames towards the aimed one, by at most 4 % of a step per frame.
++        const Nanos lead = decision.present - now;
++        correction = std::clamp((lead - decision.lead) / 8, -(base / 25), base / 25);
++        lastPresent = decision.present;
++        return decision;
++    }
++
++private:
++    Nanos aimedLead() const {
++        return std::clamp(static_cast<Nanos>(settings.leadJitters) * jitter, settings.minLead, settings.maxLead);
++    }
++
++    Settings settings{};
++    Nanos period = 0;
++    Nanos jitter = 0;
++    Nanos lastArrival = 0;
++    Nanos lastPresent = 0;
++    Nanos correction = 0;
++    bool started = false;
++};
++
++// The game's time step of each frame, written by the game thread when it polls input at the start of a frame and
++// read by the flip thread when that frame is shown (frames are shown in the order they were started). A reader that
++// finds the queue far from its usual depth empties it and the pacer falls back to the measured period.
++class GameSteps {
++public:
++    void Push(std::int64_t nanos) {
++        const auto at = head.load(std::memory_order_relaxed);
++        slots[at % slots.size()].store(nanos, std::memory_order_relaxed);
++        head.store(at + 1, std::memory_order_release);
++    }
++
++    // The step of the next frame to be shown, or 0 when none is known.
++    std::int64_t Pop() {
++        const auto newest = head.load(std::memory_order_acquire);
++        if (newest - tail > MaxDepth) tail = newest - UsualDepth;
++        if (tail >= newest) return 0;
++        return slots[tail++ % slots.size()].load(std::memory_order_relaxed);
++    }
++
++    std::uint64_t Depth() const { return head.load(std::memory_order_acquire) - tail; }
++
++private:
++    static constexpr std::uint64_t MaxDepth = 8;
++    static constexpr std::uint64_t UsualDepth = 3;
++    std::array<std::atomic<std::int64_t>, 64> slots{};
++    std::atomic<std::uint64_t> head{0};
++    std::uint64_t tail = 0;   // flip thread only
++};
++
++inline GameSteps& Steps() {
++    static GameSteps steps;
++    return steps;
++}
++
++// The hold is handed to the renderer when it can wait itself: it submits the commands that put the frame into the
++// swapchain image first and waits for the moment afterwards, so the GPU has that work done when the frame is due.
++// The renderer finds the cell through the environment variable SAROS_FLIP_HOLD_CELL ("<process id>:<address in
++// hex>") and sets rendererHolds; the flip thread stores the moment (QueryPerformanceCounter ticks) before each
++// presentation and clears what is left after it.
++struct FlipHold {
++    std::atomic<std::int64_t> deadline{0};
++    std::atomic<std::int32_t> rendererHolds{0};
++};
++
++inline FlipHold& Hold() {
++    static FlipHold hold;
++    return hold;
++}
++
++// SAROS_FLIP_PACING: 0 frames are shown as they finish (as before), 1 paced by the measured arrival period,
++// 2 paced by the game's own time step (default). Pacing needs a present mode that shows a frame at once: with
++// vertical sync on (KYTY_PRESENT_MODE other than immediate or mailbox) the display paces the frames and this is off.
++inline int ConfiguredMode() {
++    static const int mode = [] {
++        const char* present = std::getenv("KYTY_PRESENT_MODE");
++        const bool immediate = present != nullptr && (std::strcmp(present, "immediate") == 0 || std::strcmp(present, "mailbox") == 0);
++        if (!immediate) return 0;
++        const char* text = std::getenv("SAROS_FLIP_PACING");
++        if (text == nullptr || text[0] == '\0') return 2;
++        return text[0] == '0' ? 0 : text[0] == '1' ? 1 : 2;
++    }();
++    return mode;
++}
++
++// Test aid, SAROS_FLIP_PACING_AB=<seconds>: pacing is switched off and on every so many seconds, so that one
++// session measures both under the same conditions.
++inline std::int64_t ConfiguredCycleNanos() {
++    static const std::int64_t nanos = [] {
++        const char* text = std::getenv("SAROS_FLIP_PACING_AB");
++        const long seconds = text != nullptr ? std::strtol(text, nullptr, 10) : 0;
++        return seconds > 0 && seconds <= 3600 ? static_cast<std::int64_t>(seconds) * 1'000'000'000 : 0;
++    }();
++    return nanos;
++}
++
++}
++
++#endif
+diff --git a/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
+new file mode 100644
+index 0000000..df6f1df
+--- /dev/null
++++ b/src/core/libs/prx/libSceVideoOut/include/GameUi.hpp
+@@ -0,0 +1,24 @@
++#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
++#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_GAMEUI_HPP
++
++#include <cstdint>
++
++namespace GameUi {
++
++void TickMenu();
++bool InSettings();
++unsigned MenuButtons();
++bool MenuMessage(unsigned msg, std::uintptr_t wp, std::intptr_t lp);
++void Pad(std::uint32_t buttons);
++void UpdateCamera(void* world, bool gameplay);
++bool MouseDelta(double dx, double dy);
++void ClearMouseDelta();
++enum class PointerAction { Move, Down, Up, Cancel };
++bool PausePointer(double x, double y, PointerAction action);
++void NotifyInputSource(bool keyboardMouse);
++void TickPrompts();
++void UnlockBundledLanguages();
++
++}
++
++#endif
+diff --git a/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp b/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+index 77cd62f..da1d3e0 100644
+--- a/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
++++ b/src/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+@@ -92,6 +92,7 @@ private:
+     Port0Presence::Mode port0Mode;
+     Port0Presence::Presence port0;
+     bool padCaptured = false;
++    bool nativeMenuInput = false;
+     bool hostFocusSynced = false;
+     SDL_hid_device* haptics = nullptr;
+     std::atomic<bool> hapticsRunning{false};
+diff --git a/src/core/libs/prx/libSceVideoOut/include/Telemetry.hpp b/src/core/libs/prx/libSceVideoOut/include/Telemetry.hpp
+index fe2b799..bae668e 100644
+--- a/src/core/libs/prx/libSceVideoOut/include/Telemetry.hpp
++++ b/src/core/libs/prx/libSceVideoOut/include/Telemetry.hpp
+@@ -50,7 +50,12 @@ public:
+ 
+     bool EmitPad(std::uint64_t frame, const PadInputState& state);
+     void EmitPresent(std::uint64_t frame, double fps);
+-    void EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs);
++    // pacing < 0: no pacing fields. Otherwise the flip pacing mode, when the frame was ready and when it was shown.
++    void EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs,
++                           int pacing = -1, std::int64_t readyNanos = 0, std::int64_t shownNanos = 0);
++    // One line per game frame while flips are timed: the time since the previous frame started and the step
++    // the game passed to its input poll.
++    void EmitTick(std::int64_t stepNanos, std::int64_t pollStepNanos);
+     std::uint64_t Dropped() const;
+ 
+ private:
+diff --git a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+index ccfb26a..b7f58a6 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+@@ -126,13 +126,35 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
+         request.w = 2560;
+         request.h = 1440;
+         request.refresh_rate = 120;
+-        SDL_DisplayMode supported{};
+-        if (SDL_GetClosestDisplayMode(displayIndex, &request, &supported) &&
+-            supported.w == request.w && supported.h == request.h && supported.refresh_rate == request.refresh_rate &&
+-            SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
++        if (const char* size = std::getenv("APS5_OUTPUT_RESOLUTION")) {
++            int w = 0, h = 0;
++            if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { request.w = w; request.h = h; }
++        }
++        if (const char* hz = std::getenv("SAROS_DISPLAY_HZ")) request.refresh_rate = std::atoi(hz);
++        // SDL's closest-mode search can pick another refresh rate for identical dimensions.
++        // Enumerate exact modes first, then let the driver choose for an unspecified rate.
++        SDL_DisplayMode supported{}, desktop{};
++        SDL_GetDesktopDisplayMode(displayIndex, &desktop);
++        bool found = false;
++        for (int i = 0; i < SDL_GetNumDisplayModes(displayIndex); ++i) {
++            SDL_DisplayMode candidate{};
++            if (SDL_GetDisplayMode(displayIndex, i, &candidate) != 0 ||
++                candidate.w != request.w || candidate.h != request.h ||
++                (request.refresh_rate && candidate.refresh_rate != request.refresh_rate)) continue;
++            supported = candidate;
++            found = true;
++            if (candidate.format == desktop.format && (request.refresh_rate || candidate.refresh_rate == desktop.refresh_rate)) break;
++        }
++        if (!found && desktop.w == request.w && desktop.h == request.h &&
++            (!request.refresh_rate || request.refresh_rate == desktop.refresh_rate)) {
++            supported = desktop;
++            found = true;
++        }
++        if (found && SDL_SetWindowDisplayMode(window, &supported) == 0 && SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0) {
+             fullscreenFlag = SDL_WINDOW_FULLSCREEN;
+         } else {
+-            std::fprintf(stderr, "[saros-display] exclusive 2560x1440@120 unavailable, using borderless desktop\n");
++            std::fprintf(stderr, "[saros-display] exclusive %dx%d@%d unavailable (matched=%d, %s), using desktop\n",
++                         request.w, request.h, request.refresh_rate, found, SDL_GetError());
+             SDL_SetWindowDisplayMode(window, nullptr);
+             require(SDL_SetWindowFullscreen(window, fullscreenFlag) == 0, SDL_GetError());
+         }
+@@ -174,6 +196,7 @@ SDL_Window* DisplayWindow::Handle() const {
+ void DisplayWindow::ToggleFullscreen() {
+     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
+     fullscreen->Toggle();
++    std::fprintf(stderr, "[saros-display] fullscreen shortcut: %s\n", hostWindow->IsFullscreen() ? "on" : "off");
+     fullscreen->Refresh(MouseIsOpen_nid_no_patch() || SarosMenuCursor::PointerMode());
+ }
+ 
+@@ -193,7 +216,9 @@ void DisplayWindow::DrawableSize(std::uint32_t& width, std::uint32_t& height) co
+ namespace {
+ bool TitleEveryFrame() {
+ #ifdef _WIN32
+-    return true;
++    // Setting the title is a window message on the flip thread, with the game's flip event waiting behind it,
++    // for a frame counter nobody reads at that rate. Once a second now.
++    return false;
+ #else
+     return std::getenv("APS5_TITLE_EVERY_FRAME") != nullptr;
+ #endif
+@@ -223,7 +248,20 @@ void DisplayWindow::UpdateTitle() {
+         SDL_SetWindowTitle(window, text);
+         titleSet = now;
+     }
+-    if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch() || SarosMenuCursor::PointerMode());
++    const bool menuPointer = SarosMenuCursor::PointerMode();
++    if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch() || menuPointer);
++    static const bool tracePointer = std::getenv("SAROS_MENU_CURSOR_TRACE") != nullptr;
++    if (tracePointer) {
++        static int last = -1;
++        const auto flags = SDL_GetWindowFlags(window);
++        const int state = (menuPointer ? 1 : 0) | (SDL_GetRelativeMouseMode() ? 2 : 0) |
++                          ((flags & SDL_WINDOW_FULLSCREEN) ? 4 : 0) | (SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE ? 8 : 0);
++        if (state != last) {
++            last = state;
++            std::fprintf(stderr, "[pc-pointer] menu=%d relative=%d fullscreen=%d cursor=%d\n",
++                         !!(state & 1), !!(state & 2), !!(state & 4), !!(state & 8));
++        }
++    }
+ #ifdef _WIN32
+     SarosNativeScale::update(frameNum);
+ #endif
+@@ -284,6 +322,7 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
+ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::uintptr_t wParam, std::intptr_t lParam, std::uintptr_t subclassId, std::uintptr_t referenceData) {
+ #ifdef _WIN32
+     static_cast<void>(subclassId);
++    if (SarosMenuCursor::HandleWindowMessage(static_cast<HWND>(hwnd), message, wParam, lParam)) return message == WM_SETCURSOR ? TRUE : 0;
+     if (message == WM_SIZING) {
+         reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+         return TRUE;
+diff --git a/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
+new file mode 100644
+index 0000000..a85ca01
+--- /dev/null
++++ b/src/core/libs/prx/libSceVideoOut/src/GameUi.cpp
+@@ -0,0 +1,2664 @@
++#include "prx/libSceVideoOut/include/GameUi.hpp"
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++#include "VerifiedGuestSignatures.hpp"
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cctype>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "SDL_events.h"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++namespace {
++
++constexpr std::uintptr_t NameBlocks = 0x924c750;
++constexpr std::uintptr_t ObjectArray = 0x92a0b10;
++constexpr std::uintptr_t ProcessEventCode = 0x453462;
++constexpr std::uintptr_t SystemMenuVtable = 0x839f598;
++constexpr std::uintptr_t SystemMenuConstruct = 0x63dcac2;
++constexpr std::uintptr_t SystemMenuDestruct = 0x63dd4be;
++constexpr std::size_t SlotProcessEvent = 80;
++constexpr std::size_t SlotConstruct = 121;
++constexpr std::size_t SlotDestruct = 122;
++constexpr std::size_t ScreenPageOverlay = 0x418;
++constexpr std::size_t ScreenMainOverlay = 0x420;
++constexpr std::size_t ScreenButtons = 0x438;
++constexpr std::size_t ScreenResume = 0x440;
++constexpr std::size_t ScreenPageSettings = 0x590;
++constexpr std::size_t MenuBackGuide = 0x398;
++constexpr std::size_t SettingsOverlayContent = 0x3b0;
++constexpr std::size_t SettingsTabGroup = 0x3b8;
++constexpr std::size_t SettingsButtonGuides = 0x3c0;
++constexpr std::size_t SettingsResetGuide = 0x3c8;
++constexpr std::size_t PageSettingsBox = 0x420;
++constexpr std::size_t PageSettingName = 0x428;
++constexpr std::size_t PageOverlayInfo = 0x430;
++constexpr std::size_t TabGroupTabsBox = 0x3e0;
++constexpr std::size_t ButtonText = 0x408;
++constexpr std::size_t ButtonTitle = 0x448;
++constexpr std::size_t ButtonFocused = 0x464;
++constexpr std::size_t SettingModified = 0x468;
++constexpr std::size_t EnumValueText = 0x4b0;
++constexpr std::size_t EnumLeftText = 0x4b8;
++constexpr std::size_t EnumLeftImage = 0x4c0;
++constexpr std::size_t EnumRightText = 0x4c8;
++constexpr std::size_t EnumRightImage = 0x4d0;
++constexpr std::size_t SliderValueText = 0x4c8;
++constexpr std::size_t SliderOverlay = 0x4d0;
++constexpr std::size_t SliderThumbnail = 0x4d8;
++constexpr std::size_t SliderSizeBoxValue = 0x4e0;
++constexpr std::size_t SliderProgressImage = 0x4e8;
++constexpr std::size_t SliderToggleActive = 0x4f0;
++constexpr std::size_t SliderToggleInactive = 0x4f8;
++constexpr std::size_t SliderToggleable = 0x510;
++constexpr std::uint32_t PadCross = 0x4000;
++
++struct Object {
++    void** vtable;
++    std::uint32_t flags;
++    std::uint32_t index;
++    Object* type;
++    std::uint32_t name;
++    std::uint32_t number;
++    Object* outer;
++};
++
++struct Item {
++    Object* object;
++    std::int32_t flags;
++    std::int32_t cluster;
++    std::int32_t serial;
++    std::int32_t reserved;
++};
++
++struct Chunks {
++    Item** objects;
++    Item* preallocated;
++    std::int32_t maximum;
++    std::int32_t count;
++    std::int32_t maximumChunks;
++    std::int32_t chunks;
++};
++
++struct String {
++    const char16_t* data;
++    std::int32_t count;
++    std::int32_t capacity;
++};
++
++struct Text {
++    void* data;
++    std::uint64_t flags;
++};
++
++using Method = void APS5_VABI (*)(Object*);
++using Dispatch = void APS5_VABI (*)(Object*, Object*, void*);
++
++Method originalConstruct = nullptr;
++Method originalDestruct = nullptr;
++Object *functionCreate = nullptr;
++Object *functionAddChild = nullptr;
++Object *functionSetText = nullptr;
++Object *functionRichSetText = nullptr;
++Object *functionToText = nullptr;
++Object* widgetLibrary = nullptr;
++Object* textLibrary = nullptr;
++std::mutex buttonsMutex;
++Object* quitButton = nullptr;
++Object* settingsButton = nullptr;
++std::array<Object*, 9> pauseRows{};
++Object* pauseScreen = nullptr;
++Object* pressedRow = nullptr;
++Object* hoveredRow = nullptr;
++Object *geometry = nullptr, *localSize = nullptr, *localToViewport = nullptr, *viewportSize = nullptr;
++Object *slateLibrary = nullptr, *layoutLibrary = nullptr, *visible = nullptr, *enabled = nullptr, *focus = nullptr;
++constexpr std::uintptr_t HmqAccept = 0x17ee690;
++constexpr std::uintptr_t HmqImageSetProgress = 0xdb5d1a;
++using Accept = bool APS5_VABI (*)(Object*, int);
++using SetProgressFn = void APS5_VABI (*)(Object*, float);
++struct Point { double x, y; };
++struct Geometry { alignas(8) std::uint8_t data[56]; };
++void Call(Object*, Object*, void*);
++Object* field(Object* o, std::size_t offset) {
++    if (!o) return nullptr;
++    return *reinterpret_cast<Object**>(reinterpret_cast<std::uint8_t*>(o) + offset);
++}
++bool widgetFlag(Object* widget, Object* fn) {
++    bool result = false;
++    if (widget && fn) Call(widget, fn, &result);
++    return result;
++}
++std::atomic<bool> installed{false};
++std::atomic<bool> attempted{false};
++
++std::uint32_t lastButtons = 0;
++
++bool Readable(std::uintptr_t address, std::size_t size) {
++    MEMORY_BASIC_INFORMATION info{};
++    if (address < 0x10000 || VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info)) return false;
++    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
++    return address + size <= reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
++}
++
++bool NameIs(const Object* object, std::string_view wanted) {
++    if (!object) return false;
++    const auto* blocks = reinterpret_cast<const std::uint8_t* const*>(NameBlocks);
++    const std::uint8_t* block = blocks[object->name >> 16];
++    if (block == nullptr) return false;
++    const std::uint8_t* entry = block + static_cast<std::size_t>(object->name & 0xffffu) * 2;
++    std::uint16_t header = 0;
++    std::memcpy(&header, entry, sizeof(header));
++    if ((header & 1u) != 0 || static_cast<std::size_t>(header >> 6) != wanted.size()) return false;
++    return std::memcmp(entry + 2, wanted.data(), wanted.size()) == 0;
++}
++
++std::string NameStr(const Object* object) {
++    if (!object) return "(null)";
++    const auto* blocks = reinterpret_cast<const std::uint8_t* const*>(NameBlocks);
++    const std::uint8_t* block = blocks[object->name >> 16];
++    if (!block) return "(bad-block)";
++    const std::uint8_t* entry = block + static_cast<std::size_t>(object->name & 0xffffu) * 2;
++    std::uint16_t header = 0;
++    std::memcpy(&header, entry, sizeof(header));
++    if ((header & 1u) != 0) return "(wide)";
++    return std::string(reinterpret_cast<const char*>(entry + 2), static_cast<std::size_t>(header >> 6));
++}
++
++Object* Find(std::string_view name, std::string_view outer, std::string_view type) {
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    for (std::int32_t i = 0; i < array->count; ++i) {
++        Object* object = array->objects[i / 65536][i % 65536].object;
++        if (object == nullptr || object->type == nullptr || !NameIs(object, name) || !NameIs(object->type, type)) continue;
++        if (outer.empty() || (object->outer != nullptr && NameIs(object->outer, outer))) return object;
++    }
++    return nullptr;
++}
++
++void Call(Object* object, Object* function, void* parameters) {
++    reinterpret_cast<Dispatch>(object->vtable[SlotProcessEvent])(object, function, parameters);
++}
++
++bool Resolve() {
++    if (functionCreate != nullptr) return true;
++    Object* create = Find("Create", "WidgetBlueprintLibrary", "Function");
++    Object* addChild = Find("AddChild", "PanelWidget", "Function");
++    Object* setText = Find("SetText", "HmqTextBlock", "Function");
++    Object* richSetText = Find("SetText", "HmqRichTextBlock", "Function");
++    if (!richSetText) richSetText = Find("SetText", "RichTextBlock", "Function");
++    Object* toText = Find("Conv_StringToText", "KismetTextLibrary", "Function");
++    widgetLibrary = Find("Default__WidgetBlueprintLibrary", "", "WidgetBlueprintLibrary");
++    textLibrary = Find("Default__KismetTextLibrary", "", "KismetTextLibrary");
++    if (create == nullptr || addChild == nullptr || setText == nullptr || toText == nullptr || widgetLibrary == nullptr || textLibrary == nullptr) {
++        std::fprintf(stderr, "[game-ui] engine functions not found: %p %p %p %p %p %p\n", static_cast<void*>(create), static_cast<void*>(addChild),
++                     static_cast<void*>(setText), static_cast<void*>(toText), static_cast<void*>(widgetLibrary), static_cast<void*>(textLibrary));
++        return false;
++    }
++    functionAddChild = addChild;
++    functionSetText = setText;
++    functionRichSetText = richSetText;
++    functionToText = toText;
++    functionCreate = create;
++    return true;
++}
++
++Object* AddButton(Object* screen, const char16_t* label, int size) {
++    if (!Resolve()) return nullptr;
++    auto* base = reinterpret_cast<std::uint8_t*>(screen);
++    Object* list = *reinterpret_cast<Object**>(base + ScreenButtons);
++    Object* resume = *reinterpret_cast<Object**>(base + ScreenResume);
++    if (list == nullptr || resume == nullptr || resume->type == nullptr) return nullptr;
++    struct {
++        Object* context;
++        Object* type;
++        Object* player;
++        Object* result;
++    } create{screen, resume->type, nullptr, nullptr};
++    Call(widgetLibrary, functionCreate, &create);
++    Object* button = create.result;
++    if (button == nullptr) {
++        std::fprintf(stderr, "[game-ui] the game did not create the button\n");
++        return nullptr;
++    }
++    struct {
++        String in;
++        Text out;
++    } convert{{label, size, size}, {nullptr, 0}};
++    Call(textLibrary, functionToText, &convert);
++    std::memcpy(reinterpret_cast<std::uint8_t*>(button) + ButtonText, &convert.out, sizeof(convert.out));
++    Object* title = *reinterpret_cast<Object**>(reinterpret_cast<std::uint8_t*>(button) + ButtonTitle);
++    if (title != nullptr) {
++        struct {
++            Text text;
++        } set{convert.out};
++        Call(title, functionSetText, &set);
++    }
++    struct {
++        Object* content;
++        Object* slot;
++    } add{button, nullptr};
++    Call(list, functionAddChild, &add);
++    return add.slot ? button : nullptr;
++}
++
++enum Command { Select = 1, Back, BindKey, BindMouse, Tab, Open, SetSlider = 7 };
++constexpr int TabCount = 5;
++constexpr int RowCount = 32;
++constexpr int SliderRowCount = 8;
++constexpr int TitleUnits = 48;
++constexpr int TabUnits = 32;
++constexpr int LabelUnits = 64;
++constexpr int ValueUnits = 64;
++constexpr int DescUnits = 256;
++constexpr int KindEnum = 0;
++constexpr int KindAction = 1;
++constexpr int KindSlider = 2;
++constexpr int FlagModified = 1;
++
++struct MenuRowData {
++    std::int32_t kind;
++    std::int32_t flags;
++    std::int32_t sliderPermille;
++    char16_t label[LabelUnits];
++    char16_t value[ValueUnits];
++    char16_t description[DescUnits];
++};
++
++struct MenuChannel {
++    LONG sequence, command, row, argument, done, count, state, selection, tabCount, activeTab, liveFov, livePromptMode;
++    char16_t headerTitle[TitleUnits];
++    char16_t tabNames[TabCount][TabUnits];
++    MenuRowData rows[RowCount];
++};
++static_assert(sizeof(MenuChannel) == 25424);
++
++MenuChannel* channel() {
++    static MenuChannel* const memory = []() -> MenuChannel* {
++        wchar_t name[100]{};
++        const auto len = GetEnvironmentVariableW(L"SAROS_NATIVE_MENU", name, 100);
++        if (!len || len >= 100) {
++            std::fprintf(stderr, "[pc-menu] SAROS_NATIVE_MENU missing (len=%lu)\n", static_cast<unsigned long>(len));
++            return nullptr;
++        }
++        HANDLE map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
++        if (!map) {
++            std::fprintf(stderr, "[pc-menu] OpenFileMappingW failed err=%lu\n", GetLastError());
++            return nullptr;
++        }
++        auto* view = static_cast<MenuChannel*>(MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(MenuChannel)));
++        CloseHandle(map);
++        if (!view) std::fprintf(stderr, "[pc-menu] MapViewOfFile failed err=%lu\n", GetLastError());
++        return view;
++    }();
++    return memory;
++}
++
++Object *setVisibility = nullptr, *getVisibility = nullptr, *clearChildren = nullptr;
++Object *addChildOverlay = nullptr, *overlayHAlign = nullptr, *overlayVAlign = nullptr;
++Object *addChildHBox = nullptr, *hboxSetSize = nullptr, *hboxSetHAlign = nullptr, *hboxSetVAlign = nullptr;
++Object *scrollIntoView = nullptr, *getScrollOffset = nullptr, *setScrollOffset = nullptr, *setRenderOpacity = nullptr, *setWidthOverride = nullptr;
++Object *userWidgetClass = nullptr, *panelClass = nullptr, *buttonClass = nullptr, *scrollBoxClass = nullptr;
++Object *textBlockClass = nullptr, *richTextClass = nullptr, *enumClass = nullptr, *sliderClass = nullptr, *settingsPageClass = nullptr;
++Object *enumNavigate = nullptr, *sliderNavigate = nullptr;
++
++Object* pcMenu = nullptr;
++Object* pcPage = nullptr;
++Object* pcScrollBox = nullptr;
++Object* pcHeaderRichText = nullptr;
++Object* pcSettingTitle = nullptr;
++Object* pcInfoContainer = nullptr;
++Object* pcDescText = nullptr;
++Object* pcBackGuide = nullptr;
++std::array<Object*, TabCount> pcTabs{};
++std::array<Object*, TabCount> tabInactiveOverlays{};
++std::array<Object*, TabCount> tabActiveOverlays{};
++std::array<Object*, TabCount> tabInactiveTexts{};
++std::array<Object*, TabCount> tabActiveTexts{};
++std::array<std::u16string, TabCount> lastTabLabels{};
++std::array<Object*, RowCount> pcEnumRows{};
++std::array<Object*, SliderRowCount> pcSliderRows{};
++std::array<Object*, RowCount> activeRows{};
++std::array<Object*, RowCount> rowPips{};
++std::array<std::u16string, RowCount> lastLabels{};
++std::array<std::u16string, RowCount> lastValues{};
++std::array<std::u16string, RowCount> rowTitles{};
++std::array<std::u16string, RowCount> rowDescs{};
++std::array<int, RowCount> rowKinds{};
++std::array<Text, RowCount> rowValueSlots{};
++std::array<Text, TabCount> tabInactiveSlots{};
++std::array<Text, TabCount> tabActiveSlots{};
++Text headerTextSlot{};
++Text settingTitleSlot{};
++Text descTextSlot{};
++std::u16string lastHeaderTitle{};
++std::u16string lastDescText{};
++std::uint8_t arrowMask = 0; // bit0=LeftText, bit1=LeftImg, bit2=RightText, bit3=RightImg
++bool pcMenuFailed = false;
++int activeTabIndex = 0;
++int displayedTabs = TabCount;
++int draggingSliderRow = -1;
++int lastDragPermille = -1;
++int pendingDragRow = -1;
++int pendingDragPermille = -1;
++int lastChannelFov = std::getenv("SAROS_CAMERA_FOV") ? std::atoi(std::getenv("SAROS_CAMERA_FOV")) : 0;
++std::atomic<float> requestedFov{std::getenv("SAROS_CAMERA_FOV") ? static_cast<float>(std::atoi(std::getenv("SAROS_CAMERA_FOV"))) : 0.0f};
++std::atomic<bool> fovDirty{false};
++
++int initialPromptMode() {
++    const char* mode = std::getenv("SAROS_PROMPT_MODE");
++    if (!mode) return 0;
++    if (std::string_view(mode) == "keyboard") return 1;
++    if (std::string_view(mode) == "controller") return 2;
++    return 0;
++}
++int lastChannelPromptMode = initialPromptMode();
++std::atomic<int> requestedPromptMode{initialPromptMode()};
++std::atomic<bool> lastInputKbm{[] {
++    const char* mp = std::getenv("ANYPS5_MOUSE_PAD");
++    return mp != nullptr && std::string_view(mp) == "1";
++}()};
++constexpr std::size_t ImageBrushOffset = 0x170;
++constexpr std::size_t ImageResourceOffset = ImageBrushOffset + 0x38;
++bool promptForceRefresh = false;
++void clearPromptPcOverrides();
++
++std::atomic<unsigned> pulseButton{0};
++std::atomic<ULONGLONG> pulseUntil{0};
++int wantedTab = -1, lastTab = -1;
++ULONGLONG tabDeadline = 0, nextTabPress = 0;
++Point lastPointer{};
++bool bindingPress = false;
++std::atomic<int> pcState{0}, queuedInput{0}, queuedWheel{0};
++std::atomic<ULONGLONG> openUntil{0}, pauseUntil{0};
++std::atomic<bool> hasPause{false};
++LONG waiting = 0;
++bool retryOpen = false;
++int selection = 0, displayed = 0;
++bool showing = false;
++
++bool isA(Object* object, Object* type) {
++    if (!object || !type) return false;
++    for (auto* cls = object->type; cls; cls = field(cls, 0x40)) if (cls == type) return true;
++    return false;
++}
++void pulse(unsigned button) {
++    pulseButton.store(button);
++    pulseUntil.store(GetTickCount64() + 90);
++}
++struct Objects { Object** data; int count, capacity; };
++Objects arrayAt(Object* object, int offset) {
++    return *reinterpret_cast<Objects*>(reinterpret_cast<std::uint8_t*>(object) + offset);
++}
++
++void command(Command kind, int row = 0, int argument = 0) {
++    auto* m = channel();
++    if (!m || waiting) {
++        if (!m && kind == Open) std::fprintf(stderr, "[pc-menu] command(Open) dropped: null channel\n");
++        return;
++    }
++    m->command = kind;
++    m->row = row;
++    m->argument = argument;
++    waiting = InterlockedIncrement(&m->sequence);
++}
++void visibility(Object* row, std::uint8_t value) {
++    if (row && setVisibility) Call(row, setVisibility, &value);
++}
++std::uint8_t getVis(Object* w) {
++    std::uint8_t v = 1;
++    if (w && getVisibility) Call(w, getVisibility, &v);
++    return v;
++}
++void setOpacity(Object* w, float op) {
++    if (w && setRenderOpacity) Call(w, setRenderOpacity, &op);
++}
++void setTextBlock(Object* block, Text& slot, const char16_t* value, Object* setFn = nullptr) {
++    Object* fn = setFn ? setFn : functionSetText;
++    if (!block || !fn || !functionToText || !textLibrary) return;
++    int length = static_cast<int>(std::char_traits<char16_t>::length(value)) + 1;
++    struct { String in; Text out; } args{{value, length, length}, slot};
++    Call(textLibrary, functionToText, &args);
++    slot = args.out;
++    Call(block, fn, &slot);
++}
++void label(Object* row, const char16_t* name) {
++    if (!row) return;
++    // Transfer the initialized FText return slot to ProcessEvent. Its assignment releases the
++    // previous value; the button owns the resulting reference after the transfer back.
++    auto* text = reinterpret_cast<Text*>(reinterpret_cast<std::uint8_t*>(row) + ButtonText);
++    int length = static_cast<int>(std::char_traits<char16_t>::length(name)) + 1;
++    struct { String in; Text out; } args{{name, length, length}, *text};
++    Call(textLibrary, functionToText, &args);
++    *text = args.out;
++    if (auto* title = field(row, ButtonTitle)) Call(title, functionSetText, text);
++}
++
++template <typename Fn>
++void walkWidgets(Object* widget, int depth, Fn&& visitor) {
++    if (!widget || depth > 32) return;
++    if (!visitor(widget, depth)) return;
++    if (isA(widget, userWidgetClass)) {
++        if (auto* tree = field(widget, 0x268)) {
++            walkWidgets(field(tree, 0x30), depth + 1, visitor);
++        }
++        return;
++    }
++    if (isA(widget, panelClass)) {
++        auto slots = arrayAt(widget, 0x168);
++        if (slots.data && slots.count > 0 && slots.count <= 1024) {
++            for (int i = 0; i < slots.count; ++i) {
++                if (slots.data[i]) walkWidgets(field(slots.data[i], 0x30), depth + 1, visitor);
++            }
++        }
++    }
++}
++
++Object* findFirstChild(Object* root, Object* wantedClass, std::initializer_list<Object*> skip = {}) {
++    Object* found = nullptr;
++    walkWidgets(root, 0, [&](Object* w, int) {
++        if (found) return false;
++        for (Object* s : skip) if (w == s) return false;
++        if (w != root && isA(w, wantedClass)) {
++            found = w;
++            return false;
++        }
++        return true;
++    });
++    return found;
++}
++
++Object* findScrollParent(Object* root, Object* targetChild) {
++    Object* best = nullptr;
++    walkWidgets(root, 0, [&](Object* w, int) {
++        if (w != targetChild && isA(w, scrollBoxClass)) {
++            if (findFirstChild(w, targetChild->type) != nullptr || [&]() {
++                bool has = false;
++                walkWidgets(w, 0, [&](Object* c, int) { if (c == targetChild) { has = true; return false; } return !has; });
++                return has;
++            }()) {
++                best = w;
++            }
++        }
++        return true;
++    });
++    return best;
++}
++
++void setTabVisual(int t, bool active) {
++    if (t < 0 || t >= TabCount || !pcTabs[t]) return;
++    if (tabInactiveOverlays[t] && tabActiveOverlays[t]) {
++        visibility(tabInactiveOverlays[t], active ? 1 : 4);
++        visibility(tabActiveOverlays[t], active ? 4 : 1);
++    }
++    if (!tabInactiveTexts[t] && tabActiveTexts[t]) {
++        setOpacity(tabActiveTexts[t], active ? 1.0f : 0.65f);
++    }
++}
++
++void setActiveTabVisual(int idx) {
++    activeTabIndex = idx;
++    for (int t = 0; t < displayedTabs; ++t) {
++        setTabVisual(t, t == idx);
++    }
++}
++
++bool ensurePcMenu() {
++    if (pcMenu) return true;
++    if (pcMenuFailed || !pauseScreen || !Resolve()) return false;
++    Object* stockSettings = field(pauseScreen, ScreenPageSettings);
++    if (!stockSettings || !stockSettings->type) {
++        static bool loggedNull = false;
++        if (!loggedNull) {
++            loggedNull = true;
++            std::fprintf(stderr, "[pc-menu] ensurePcMenu waiting: ScreenPageSettings=%p\n", static_cast<void*>(stockSettings));
++        }
++        return false; // Page_Settings may still be initializing; caller can retry on next tick.
++    }
++    Object* overlayPage = field(pauseScreen, ScreenPageOverlay);
++    if (!overlayPage) {
++        pcMenuFailed = true;
++        return false;
++    }
++
++    struct { Object* context; Object* type; Object* player; Object* result; } createMenu{pauseScreen, stockSettings->type, nullptr, nullptr};
++    Call(widgetLibrary, functionCreate, &createMenu);
++    Object* menu = createMenu.result;
++    if (!menu) {
++        std::fprintf(stderr, "[pc-menu] failed to create WBP_SettingsMenu_C clone\n");
++        pcMenuFailed = true;
++        return false;
++    }
++
++    Object* menuSlot = nullptr;
++    if (addChildOverlay) {
++        struct { Object* content; Object* slot; } add{menu, nullptr};
++        Call(overlayPage, addChildOverlay, &add);
++        menuSlot = add.slot;
++    } else {
++        struct { Object* content; Object* slot; } add{menu, nullptr};
++        Call(overlayPage, functionAddChild, &add);
++        menuSlot = add.slot;
++    }
++    if (!menuSlot) {
++        std::fprintf(stderr, "[pc-menu] failed to add pcMenu to Overlay_Page\n");
++        pcMenuFailed = true;
++        return false;
++    }
++    if (overlayHAlign && overlayVAlign) {
++        std::uint8_t fill = 0;
++        Call(menuSlot, overlayHAlign, &fill);
++        Call(menuSlot, overlayVAlign, &fill);
++    }
++    visibility(menu, 1); // Start collapsed until opened.
++
++    pcMenu = menu;
++    pcBackGuide = field(pcMenu, MenuBackGuide);
++    visibility(field(pcMenu, SettingsResetGuide), 1);
++
++    Object* tabGroup = field(pcMenu, SettingsTabGroup);
++    Object* overlayContent = field(pcMenu, SettingsOverlayContent);
++    Object* btnGuides = field(pcMenu, SettingsButtonGuides);
++
++    pcHeaderRichText = richTextClass ? findFirstChild(pcMenu, richTextClass, {tabGroup, overlayContent, btnGuides}) : nullptr;
++    if (pcHeaderRichText && functionRichSetText) {
++        setTextBlock(pcHeaderRichText, headerTextSlot, u"PC SETTINGS", functionRichSetText);
++        lastHeaderTitle = u"PC SETTINGS";
++    }
++
++    // Extract stock tabs from HorizontalBox_Tabs and append 5th tab.
++    Object* tabBox = tabGroup ? field(tabGroup, TabGroupTabsBox) : nullptr;
++    if (!tabBox) {
++        std::fprintf(stderr, "[pc-menu] missing HorizontalBox_Tabs\n");
++        pcMenuFailed = true;
++        return false;
++    }
++    auto tabSlots = arrayAt(tabBox, 0x168);
++    int origTabs = (tabSlots.data && tabSlots.count > 0) ? std::min<int>(tabSlots.count, TabCount) : 0;
++    for (int t = 0; t < origTabs; ++t) {
++        pcTabs[t] = tabSlots.data[t] ? field(tabSlots.data[t], 0x30) : nullptr;
++    }
++    while (origTabs > 0 && origTabs < TabCount) {
++        struct { Object* context; Object* type; Object* player; Object* result; } ct{pcMenu, pcTabs[0]->type, nullptr, nullptr};
++        Call(widgetLibrary, functionCreate, &ct);
++        if (!ct.result) break;
++        Object* hslot = nullptr;
++        if (addChildHBox) {
++            struct { Object* content; Object* slot; } add{ct.result, nullptr};
++            Call(tabBox, addChildHBox, &add);
++            hslot = add.slot;
++        } else {
++            struct { Object* content; Object* slot; } add{ct.result, nullptr};
++            Call(tabBox, functionAddChild, &add);
++            hslot = add.slot;
++        }
++        if (hslot && hboxSetHAlign && hboxSetVAlign) {
++            std::uint8_t fill = 0;
++            Call(hslot, hboxSetHAlign, &fill);
++            Call(hslot, hboxSetVAlign, &fill);
++        }
++        pcTabs[origTabs++] = ct.result;
++    }
++    // Ensure all tab slots share equal Fill width and capture Overlay_Active/Inactive + text widgets.
++    tabSlots = arrayAt(tabBox, 0x168);
++    if (tabSlots.data && hboxSetSize) {
++        for (int t = 0; t < std::min<int>(tabSlots.count, TabCount); ++t) {
++            if (tabSlots.data[t]) {
++                struct { float value; std::uint8_t rule; std::uint8_t pad[3]; } sz{1.0f, 1, {}};
++                Call(tabSlots.data[t], hboxSetSize, &sz);
++            }
++        }
++    }
++    for (int t = 0; t < TabCount; ++t) {
++        if (!pcTabs[t]) continue;
++        walkWidgets(pcTabs[t], 0, [&](Object* w, int) {
++            if (NameIs(w, "Overlay_Inactive")) tabInactiveOverlays[t] = w;
++            else if (NameIs(w, "Overlay_Active")) tabActiveOverlays[t] = w;
++            else if (NameIs(w, "TextBlock_NameInactive")) tabInactiveTexts[t] = w;
++            else if (NameIs(w, "TextBlock_NameActive")) tabActiveTexts[t] = w;
++            return true;
++        });
++        if (!tabActiveTexts[t]) tabActiveTexts[t] = findFirstChild(pcTabs[t], textBlockClass);
++    }
++
++    // Find the best SettingsMenuPageWidget child inside Overlay_Content (one containing an EnumSettingWidget).
++    Object* enumTemplate = nullptr;
++    if (overlayContent) {
++        auto pageSlots = arrayAt(overlayContent, 0x168);
++        if (pageSlots.data && pageSlots.count > 0 && pageSlots.count <= 64) {
++            for (int i = 0; i < pageSlots.count; ++i) {
++                Object* candidate = pageSlots.data[i] ? field(pageSlots.data[i], 0x30) : nullptr;
++                if (!candidate) continue;
++                if (!pcPage && isA(candidate, settingsPageClass)) {
++                    Object* box = field(candidate, PageSettingsBox);
++                    Object* et = box ? findFirstChild(box, enumClass) : nullptr;
++                    if (et) {
++                        pcPage = candidate;
++                        enumTemplate = et;
++                    }
++                }
++                visibility(candidate, candidate == pcPage ? 0 : 1);
++            }
++        }
++    }
++    if (!pcPage || !enumTemplate) {
++        std::fprintf(stderr, "[pc-menu] missing SettingsMenuPageWidget (%p) or EnumSettingWidget template (%p)\n",
++                     static_cast<void*>(pcPage), static_cast<void*>(enumTemplate));
++        pcMenuFailed = true;
++        return false;
++    }
++
++    Object* settingsBox = field(pcPage, PageSettingsBox);
++    pcScrollBox = findScrollParent(pcPage, settingsBox);
++    pcSettingTitle = field(pcPage, PageSettingName);
++
++    // Record which left/right arrow sub-widgets are visible in the game's EnumSettingWidget blueprint.
++    const auto isVis = [](std::uint8_t v) { return v == 0 || v == 3 || v == 4; };
++    arrowMask = 0;
++    if (isVis(getVis(field(enumTemplate, EnumLeftText)))) arrowMask |= 1;
++    if (isVis(getVis(field(enumTemplate, EnumLeftImage)))) arrowMask |= 2;
++    if (isVis(getVis(field(enumTemplate, EnumRightText)))) arrowMask |= 4;
++    if (isVis(getVis(field(enumTemplate, EnumRightImage)))) arrowMask |= 8;
++    if ((arrowMask & 3) == 0) arrowMask |= 2;
++    if ((arrowMask & 12) == 0) arrowMask |= 8;
++
++    // Pick the single description block inside Overlay_Info and collapse any alternate info panels.
++    if (Object* infoOverlay = field(pcPage, PageOverlayInfo)) {
++        auto infoSlots = arrayAt(infoOverlay, 0x168);
++        Object* chosenInfoWidget = nullptr;
++        if (infoSlots.data && infoSlots.count > 0 && infoSlots.count <= 32) {
++            for (int i = 0; i < infoSlots.count; ++i) {
++                Object* w = infoSlots.data[i] ? field(infoSlots.data[i], 0x30) : nullptr;
++                if (!w) continue;
++                if (!chosenInfoWidget && isA(w, textBlockClass)) {
++                    chosenInfoWidget = w;
++                    pcInfoContainer = w;
++                    pcDescText = w;
++                } else if (!chosenInfoWidget) {
++                    Object* desc = findFirstChild(w, textBlockClass);
++                    if (desc) {
++                        chosenInfoWidget = w;
++                        pcInfoContainer = w;
++                        pcDescText = desc;
++                    }
++                }
++                visibility(w, w == chosenInfoWidget ? 0 : 1);
++            }
++        }
++    }
++
++    // Find an existing SliderSettingWidget template before clearing VerticalBox_Settings.
++    Object* sliderTemplate = sliderClass ? findFirstChild(settingsBox, sliderClass) : nullptr;
++    if (!sliderTemplate && sliderClass && overlayContent) {
++        sliderTemplate = findFirstChild(overlayContent, sliderClass);
++    }
++
++    // Replace template rows inside VerticalBox_Settings with our 32 enum rows and up to 8 slider rows.
++    if (clearChildren) Call(settingsBox, clearChildren, nullptr);
++    for (int i = 0; i < RowCount; ++i) {
++        struct { Object* context; Object* type; Object* player; Object* result; } cr{pcPage, enumTemplate->type, nullptr, nullptr};
++        Call(widgetLibrary, functionCreate, &cr);
++        Object* row = cr.result;
++        if (!row) break;
++        struct { Object* content; Object* slot; } add{row, nullptr};
++        Call(settingsBox, functionAddChild, &add);
++        if (!add.slot) break;
++        reinterpret_cast<std::uint8_t*>(row)[0x488] = 1; // bEditable
++        walkWidgets(row, 0, [&](Object* w, int) {
++            if (NameIs(w, "HorizontalBox_Values")) {
++                rowPips[i] = w;
++                visibility(w, 1); // Hide the 2-option toggle pip bar on cloned PC rows.
++                return false;
++            }
++            return true;
++        });
++        visibility(row, 1);
++        pcEnumRows[i] = row;
++
++        if (i < SliderRowCount && sliderTemplate && sliderTemplate->type) {
++            struct { Object* context; Object* type; Object* player; Object* result; } sr{pcPage, sliderTemplate->type, nullptr, nullptr};
++            Call(widgetLibrary, functionCreate, &sr);
++            if (Object* srow = sr.result) {
++                struct { Object* content; Object* slot; } sadd{srow, nullptr};
++                Call(settingsBox, functionAddChild, &sadd);
++                if (sadd.slot) {
++                    auto* sbytes = reinterpret_cast<std::uint8_t*>(srow);
++                    sbytes[0x488] = 1; // bEditable
++                    sbytes[SliderToggleable] = 0;
++                    visibility(field(srow, SliderToggleActive), 1);
++                    visibility(field(srow, SliderToggleInactive), 1);
++                    visibility(field(srow, SliderThumbnail), 1);
++                    if (Object* sizeBox = field(srow, SliderSizeBoxValue); sizeBox && setWidthOverride) {
++                        float w = 96.0f;
++                        Call(sizeBox, setWidthOverride, &w);
++                    }
++                    visibility(srow, 1);
++                    pcSliderRows[i] = srow;
++                }
++            }
++        }
++    }
++
++    std::fprintf(stderr, "[pc-menu] cloned SettingsMenu header=%p tabs=%d page=%p scroll=%p desc=%p arrowMask=0x%x rows=%zu sliders=%zu\n",
++                 static_cast<void*>(pcHeaderRichText), origTabs, static_cast<void*>(pcPage),
++                 static_cast<void*>(pcScrollBox), static_cast<void*>(pcDescText),
++                 static_cast<unsigned>(arrowMask),
++                 static_cast<std::size_t>(std::count_if(pcEnumRows.begin(), pcEnumRows.end(), [](Object* r) { return r != nullptr; })),
++                 static_cast<std::size_t>(std::count_if(pcSliderRows.begin(), pcSliderRows.end(), [](Object* r) { return r != nullptr; })));
++    if (pcMenu) {
++        promptForceRefresh = true;
++    }
++    return pcEnumRows[0] != nullptr;
++}
++
++void updateInfoPanel(int i) {
++    if (i < 0 || i >= displayed) return;
++    if (pcSettingTitle) {
++        const std::u16string& title = (pcState.load() == 2) ? lastHeaderTitle : rowTitles[i];
++        setTextBlock(pcSettingTitle, settingTitleSlot, title.c_str());
++    }
++    if (pcInfoContainer) visibility(pcInfoContainer, 0);
++    if (pcDescText && lastDescText != rowDescs[i]) {
++        setTextBlock(pcDescText, descTextSlot, rowDescs[i].c_str());
++        lastDescText = rowDescs[i];
++    }
++}
++
++void selectRow(int i, bool ensureVisible) {
++    if (displayed <= 0 || i < 0 || i >= displayed) return;
++    selection = i;
++    Object* row = activeRows[i];
++    if (focus && row) Call(row, focus, nullptr);
++    if (row == pcEnumRows[i] && rowPips[i]) visibility(rowPips[i], 1);
++    updateInfoPanel(i);
++    if (ensureVisible && pcScrollBox && scrollIntoView && row) {
++        struct { Object* widget; std::uint8_t animate; std::uint8_t dest; std::uint8_t pad[2]; float padding; } args{
++            row, 0, 0, {}, 0.0f
++        };
++        Call(pcScrollBox, scrollIntoView, &args);
++    }
++}
++
++void setRowArrowsVisible(Object* row, bool showArrows) {
++    if (!row) return;
++    const auto vis = [&](int bit, std::size_t off) {
++        visibility(field(row, off), (showArrows && (arrowMask & bit)) ? 0 : 1);
++    };
++    vis(1, EnumLeftText);
++    vis(2, EnumLeftImage);
++    vis(4, EnumRightText);
++    vis(8, EnumRightImage);
++}
++
++void resetPage() {
++    clearPromptPcOverrides();
++    pcState.store(0);
++    queuedInput.store(0);
++    queuedWheel.store(0);
++    wantedTab = -1;
++    bindingPress = false;
++    retryOpen = false;
++    pcMenuFailed = false;
++    pcMenu = pcPage = pcScrollBox = pcHeaderRichText = pcSettingTitle = pcInfoContainer = pcDescText = pcBackGuide = nullptr;
++    pcTabs.fill(nullptr);
++    tabInactiveOverlays.fill(nullptr);
++    tabActiveOverlays.fill(nullptr);
++    tabInactiveTexts.fill(nullptr);
++    tabActiveTexts.fill(nullptr);
++    pcEnumRows.fill(nullptr);
++    pcSliderRows.fill(nullptr);
++    activeRows.fill(nullptr);
++    rowPips.fill(nullptr);
++    for (auto& entry : lastTabLabels) entry.clear();
++    for (auto& entry : lastLabels) entry.clear();
++    for (auto& entry : lastValues) entry.clear();
++    for (auto& entry : rowTitles) entry.clear();
++    for (auto& entry : rowDescs) entry.clear();
++    rowKinds.fill(0);
++    rowValueSlots.fill({});
++    tabInactiveSlots.fill({});
++    tabActiveSlots.fill({});
++    headerTextSlot = {};
++    settingTitleSlot = {};
++    descTextSlot = {};
++    lastHeaderTitle.clear();
++    lastDescText.clear();
++    showing = false;
++    displayed = 0;
++    selection = 0;
++    activeTabIndex = 0;
++    draggingSliderRow = -1;
++    lastDragPermille = -1;
++    pendingDragRow = -1;
++    pendingDragPermille = -1;
++}
++
++void setSliderVisualProgress(Object* row, float progress) {
++    if (Object* img = field(row, SliderProgressImage)) {
++        reinterpret_cast<SetProgressFn>(HmqImageSetProgress)(img, std::clamp(progress, 0.0f, 1.0f));
++    }
++}
++
++void showResponse(MenuChannel& m) {
++    if (!pauseScreen || !setVisibility || !getVisibility) return;
++    if (m.liveFov != lastChannelFov) {
++        lastChannelFov = m.liveFov;
++        requestedFov.store(m.liveFov >= 60 && m.liveFov <= 120 ? static_cast<float>(m.liveFov) : 0.0f);
++        fovDirty.store(true);
++    }
++    if (m.livePromptMode != lastChannelPromptMode) {
++        lastChannelPromptMode = m.livePromptMode;
++        requestedPromptMode.store(m.livePromptMode);
++        std::fprintf(stderr, "[pc-prompts] setting mode=%d\n", m.livePromptMode);
++    }
++    if (m.state == 0) {
++        if (showing) {
++            if (pcMenu) visibility(pcMenu, 1);
++            visibility(field(pauseScreen, ScreenMainOverlay), 0);
++            if (focus && settingsButton) Call(settingsButton, focus, nullptr);
++        }
++        showing = false;
++        pcState.store(0);
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++        pressedRow = hoveredRow = nullptr;
++        return;
++    }
++    if (!pcMenu && !ensurePcMenu()) {
++        if (!pcMenuFailed) retryOpen = true;
++        return;
++    }
++    retryOpen = false;
++    if (!showing) {
++        visibility(field(pauseScreen, ScreenMainOverlay), 1);
++        if (Object* stockSettings = field(pauseScreen, ScreenPageSettings)) visibility(stockSettings, 1);
++        visibility(pcMenu, 0);
++        showing = true;
++    }
++
++    if (lastHeaderTitle != m.headerTitle) {
++        lastHeaderTitle = m.headerTitle;
++        if (pcHeaderRichText && functionRichSetText) {
++            setTextBlock(pcHeaderRichText, headerTextSlot, m.headerTitle, functionRichSetText);
++        }
++    }
++
++    displayedTabs = std::clamp<int>(m.tabCount, 0, TabCount);
++    for (int t = 0; t < TabCount; ++t) {
++        if (!pcTabs[t]) continue;
++        visibility(pcTabs[t], t < displayedTabs ? 0 : 1);
++        if (t < displayedTabs && lastTabLabels[t] != m.tabNames[t]) {
++            if (tabInactiveTexts[t]) setTextBlock(tabInactiveTexts[t], tabInactiveSlots[t], m.tabNames[t]);
++            if (tabActiveTexts[t]) setTextBlock(tabActiveTexts[t], tabActiveSlots[t], m.tabNames[t]);
++            lastTabLabels[t] = m.tabNames[t];
++        }
++    }
++    const int tabIdx = std::clamp<int>(m.activeTab, 0, std::max(0, displayedTabs - 1));
++    const bool tabChanged = tabIdx != activeTabIndex;
++    setActiveTabVisual(tabIdx);
++
++    displayed = std::clamp<int>(m.count, 0, RowCount);
++    for (int i = 0; i < RowCount; ++i) {
++        Object* erow = pcEnumRows[i];
++        Object* srow = (i < SliderRowCount) ? pcSliderRows[i] : nullptr;
++        if (i < displayed) {
++            const auto& r = m.rows[i];
++            const bool isSlider = (r.kind == KindSlider && srow != nullptr);
++            Object* row = isSlider ? srow : erow;
++            Object* twin = isSlider ? erow : srow;
++            if (twin) visibility(twin, 1);
++            if (!row) {
++                activeRows[i] = nullptr;
++                continue;
++            }
++            if (activeRows[i] != row) {
++                activeRows[i] = row;
++                lastLabels[i].clear();
++                lastValues[i].clear();
++            }
++            rowKinds[i] = r.kind;
++            rowTitles[i] = r.label;
++            rowDescs[i] = r.description;
++            if (lastLabels[i] != r.label) {
++                label(row, r.label);
++                lastLabels[i] = r.label;
++            }
++            if (isSlider) {
++                if (lastValues[i] != r.value) {
++                    setTextBlock(field(row, SliderValueText), rowValueSlots[i], r.value);
++                    lastValues[i] = r.value;
++                }
++                setSliderVisualProgress(row, static_cast<float>(r.sliderPermille) / 10000.0f);
++            } else {
++                if (lastValues[i] != r.value) {
++                    setTextBlock(field(row, EnumValueText), rowValueSlots[i], r.value);
++                    lastValues[i] = r.value;
++                }
++                setRowArrowsVisible(row, r.kind == KindEnum);
++            }
++            visibility(field(row, SettingModified), (r.flags & FlagModified) ? 0 : 1);
++            visibility(row, 0);
++        } else {
++            activeRows[i] = nullptr;
++            if (erow) visibility(erow, 1);
++            if (srow) visibility(srow, 1);
++        }
++    }
++    if (tabChanged) {
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++    }
++    if (tabChanged && pcScrollBox && setScrollOffset) {
++        float zero = 0.0f;
++        Call(pcScrollBox, setScrollOffset, &zero);
++    }
++    bindingPress = false;
++    pcState.store(m.state);
++    selectRow(m.selection, true);
++    pressedRow = hoveredRow = nullptr;
++    std::fprintf(stderr, "[pc-settings] native page: %ls tab=%d (%d rows)\n",
++                 reinterpret_cast<const wchar_t*>(m.headerTitle), tabIdx, displayed);
++}
++
++void APS5_VABI HookConstruct(Object* screen) {
++    originalConstruct(screen);
++    if (!Resolve()) return;
++    auto* settings = AddButton(screen, u"PC SETTINGS", 12);
++    auto* quit = AddButton(screen, u"EXIT TO DESKTOP", 16);
++    std::lock_guard lock(buttonsMutex);
++    settingsButton = settings;
++    quitButton = quit;
++    pauseScreen = screen;
++    hasPause.store(true);
++    for (std::size_t i = 0; i < 7; ++i) pauseRows[i] = field(screen, ScreenResume + i * sizeof(Object*));
++    pauseRows[7] = settings;
++    pauseRows[8] = quit;
++    if (!geometry) {
++        localSize = Find("GetLocalSize", "SlateBlueprintLibrary", "Function");
++        localToViewport = Find("LocalToViewport", "SlateBlueprintLibrary", "Function");
++        viewportSize = Find("GetViewportSize", "WidgetLayoutLibrary", "Function");
++        slateLibrary = Find("Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary");
++        layoutLibrary = Find("Default__WidgetLayoutLibrary", "", "WidgetLayoutLibrary");
++        visible = Find("IsVisible", "Widget", "Function");
++        enabled = Find("GetIsEnabled", "Widget", "Function");
++        focus = Find("SetFocus", "Widget", "Function");
++        userWidgetClass = Find("UserWidget", "", "Class");
++        panelClass = Find("PanelWidget", "", "Class");
++        buttonClass = Find("HmqButtonWidget", "", "Class");
++        scrollBoxClass = Find("ScrollBox", "", "Class");
++        textBlockClass = Find("HmqTextBlock", "", "Class");
++        richTextClass = Find("HmqRichTextBlock", "", "Class");
++        if (!richTextClass) richTextClass = Find("RichTextBlock", "", "Class");
++        settingsPageClass = Find("SettingsMenuPageWidget", "", "Class");
++        enumClass = Find("EnumSettingWidget", "", "Class");
++        sliderClass = Find("SliderSettingWidget", "", "Class");
++        enumNavigate = Find("HandleNavigation", "EnumSettingWidget", "Function");
++        sliderNavigate = Find("HandleNavigation", "SliderSettingWidget", "Function");
++        setVisibility = Find("SetVisibility", "Widget", "Function");
++        getVisibility = Find("GetVisibility", "Widget", "Function");
++        clearChildren = Find("ClearChildren", "PanelWidget", "Function");
++        addChildOverlay = Find("AddChildToOverlay", "Overlay", "Function");
++        overlayHAlign = Find("SetHorizontalAlignment", "OverlaySlot", "Function");
++        overlayVAlign = Find("SetVerticalAlignment", "OverlaySlot", "Function");
++        addChildHBox = Find("AddChildToHorizontalBox", "HorizontalBox", "Function");
++        hboxSetSize = Find("SetSize", "HorizontalBoxSlot", "Function");
++        hboxSetHAlign = Find("SetHorizontalAlignment", "HorizontalBoxSlot", "Function");
++        hboxSetVAlign = Find("SetVerticalAlignment", "HorizontalBoxSlot", "Function");
++        scrollIntoView = Find("ScrollWidgetIntoView", "ScrollBox", "Function");
++        getScrollOffset = Find("GetScrollOffset", "ScrollBox", "Function");
++        setScrollOffset = Find("SetScrollOffset", "ScrollBox", "Function");
++        setRenderOpacity = Find("SetRenderOpacity", "Widget", "Function");
++        setWidthOverride = Find("SetWidthOverride", "SizeBox", "Function");
++        geometry = Find("GetCachedGeometry", "Widget", "Function");
++    }
++    promptForceRefresh = true;
++    std::fprintf(stderr, "[pc-menu] pause controls settings=%d exit=%d\n", !!settings, !!quit);
++}
++
++void APS5_VABI HookDestruct(Object* screen) {
++    {
++        std::lock_guard lock(buttonsMutex);
++        if (pauseScreen == screen) {
++            resetPage();
++            hasPause.store(false);
++            openUntil.store(0);
++            pauseRows.fill(nullptr);
++            pauseScreen = settingsButton = quitButton = hoveredRow = pressedRow = nullptr;
++        }
++    }
++    originalDestruct(screen);
++}
++
++bool Patch(std::uintptr_t slot, std::uintptr_t expected, void* replacement) {
++    std::uintptr_t current = 0;
++    std::memcpy(&current, reinterpret_cast<const void*>(slot), sizeof(current));
++    if (current != expected) return false;
++    DWORD old = 0;
++    if (!VirtualProtect(reinterpret_cast<void*>(slot), sizeof(void*), PAGE_READWRITE, &old)) return false;
++    std::memcpy(reinterpret_cast<void*>(slot), &replacement, sizeof(replacement));
++    VirtualProtect(reinterpret_cast<void*>(slot), sizeof(void*), old, &old);
++    return true;
++}
++
++void Install() {
++    if (attempted.exchange(true) || !SarosNativeScale::executableSignatures().valid) return;
++    const char* enabledEnv = std::getenv("SAROS_NATIVE_UI");
++    if (enabledEnv == nullptr || std::string_view(enabledEnv) != "1") return;
++    const std::uintptr_t construct = SystemMenuVtable + SlotConstruct * 8;
++    const std::uintptr_t destruct = SystemMenuVtable + SlotDestruct * 8;
++    const std::uintptr_t dispatch = SystemMenuVtable + SlotProcessEvent * 8;
++    std::uintptr_t dispatchCode = 0;
++    if (!Readable(SystemMenuVtable, 0x600) || !Readable(NameBlocks, 8) || !Readable(ObjectArray, sizeof(Chunks))) {
++        std::fprintf(stderr, "[game-ui] not installed: this is not the game build the menu entries were made for\n");
++        return;
++    }
++    std::memcpy(&dispatchCode, reinterpret_cast<const void*>(dispatch), sizeof(dispatchCode));
++    if (dispatchCode != ProcessEventCode || *reinterpret_cast<const std::uintptr_t*>(construct) != SystemMenuConstruct ||
++        *reinterpret_cast<const std::uintptr_t*>(destruct) != SystemMenuDestruct) {
++        std::fprintf(stderr, "[game-ui] not installed: this is not the game build the menu entries were made for\n");
++        return;
++    }
++    originalConstruct = reinterpret_cast<Method>(SystemMenuConstruct);
++    originalDestruct = reinterpret_cast<Method>(SystemMenuDestruct);
++    if (!Patch(construct, SystemMenuConstruct, reinterpret_cast<void*>(&HookConstruct)) || !Patch(destruct, SystemMenuDestruct, reinterpret_cast<void*>(&HookDestruct))) {
++        std::fprintf(stderr, "[game-ui] not installed: the pause menu's code is not where it is expected\n");
++        return;
++    }
++    installed.store(true);
++    std::fprintf(stderr, "[game-ui] installed\n");
++}
++
++}
++
++namespace GameUi {
++
++namespace {
++std::mutex motionMutex;
++bool lookActive = false;
++double pendingX = 0.0, pendingY = 0.0;
++}
++
++bool MouseDelta(double dx, double dy) {
++    std::lock_guard lock(motionMutex);
++    if (!lookActive) return false;
++    pendingX += dx;
++    pendingY += dy;
++    return true;
++}
++
++void ClearMouseDelta() {
++    std::lock_guard lock(motionMutex);
++    pendingX = pendingY = 0.0;
++}
++
++void UpdateCamera(void* world, bool gameplay) {
++    const float fov = requestedFov.load();
++    const bool dirty = fovDirty.load();
++    static bool fovLocked = false;
++    static const bool steady = std::getenv("SAROS_DISABLE_CAMERA_SHAKE") != nullptr;
++    static const bool direct = std::getenv("SAROS_DIRECT_MOUSE") != nullptr;
++    static const bool clockTest = std::getenv("SAROS_PC_TIMING_CHECK") != nullptr;
++    if ((!steady && !fov && !dirty && !fovLocked && !direct && !clockTest) || !world || !installed.load()) return;
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point retry{};
++    static Object *library = nullptr, *getPlayer = nullptr, *getCamera = nullptr, *setFov = nullptr, *stopShake = nullptr, *readFov = nullptr;
++    static Object *addYaw = nullptr, *addPitch = nullptr, *getTime = nullptr;
++    if (!library) {
++        if (Clock::now() < retry) return;
++        retry = Clock::now() + std::chrono::seconds(2);
++        getPlayer = Find("GetPlayerController", "GameplayStatics", "Function");
++        getCamera = Find("GetPlayerCameraManager", "GameplayStatics", "Function");
++        setFov = Find("FOV", "PlayerController", "Function");
++        readFov = Find("GetFOVAngle", "PlayerCameraManager", "Function");
++        stopShake = Find("StopAllCameraShakes", "PlayerCameraManager", "Function");
++        addYaw = Find("AddYawInput", "PlayerController", "Function");
++        addPitch = Find("AddPitchInput", "PlayerController", "Function");
++        getTime = Find("GetTimeSeconds", "GameplayStatics", "Function");
++        if (getPlayer && getCamera && setFov && stopShake && readFov)
++            library = Find("Default__GameplayStatics", "", "GameplayStatics");
++        if (!library) return;
++        std::fprintf(stderr, "[pc-camera] direct mouse %d, suppress camera shakes %d\n", direct && addYaw && addPitch, steady);
++    }
++    struct PlayerQuery { void* world; std::int32_t index; std::uint32_t pad; Object* result; };
++    double dx, dy;
++    {
++        std::lock_guard lock(motionMutex);
++        lookActive = direct && gameplay && addYaw && addPitch;
++        dx = std::exchange(pendingX, 0.0);
++        dy = std::exchange(pendingY, 0.0);
++    }
++    if (!gameplay) return;
++    if (direct && addYaw && addPitch && (dx || dy)) {
++        PlayerQuery player{world, 0, 0, nullptr};
++        Call(library, getPlayer, &player);
++        if (player.result) {
++            // Degrees per mouse count before the game's controller input scaling.
++            float yaw = static_cast<float>(dx * 0.08);
++            float pitch = static_cast<float>(dy * -0.08);
++            Call(player.result, addYaw, &yaw);
++            Call(player.result, addPitch, &pitch);
++        }
++    }
++    if (clockTest && getTime) {
++        static auto sample = Clock::time_point{};
++        auto now = Clock::now();
++        if (now >= sample) {
++            sample = now + std::chrono::seconds(5);
++            struct { void* world; double seconds; } time{world, 0.0};
++            Call(library, getTime, &time);
++            std::fprintf(stderr, "[pc-clock] world=%p elapsed=%.3f real=%.3f\n", world, time.seconds,
++                         std::chrono::duration<double>(now.time_since_epoch()).count());
++        }
++    }
++    if (!steady && !fov && !dirty && !fovLocked) return;
++    PlayerQuery camera{world, 0, 0, nullptr};
++    Call(library, getCamera, &camera);
++    if (!camera.result) return;
++    if (steady) {
++        bool immediately = true;
++        Call(camera.result, stopShake, &immediately);
++    }
++    static Object* lastCamera = nullptr;
++    const bool applyCustomFov = (fov >= 60.0f && fov <= 120.0f) && (dirty || camera.result != lastCamera || Clock::now() >= retry);
++    const bool unlockFov = (fov == 0.0f) && fovLocked;
++    if (applyCustomFov || unlockFov) {
++        if (applyCustomFov) retry = Clock::now() + std::chrono::seconds(1);
++        PlayerQuery player{world, 0, 0, nullptr};
++        Call(library, getPlayer, &player);
++        if (player.result) {
++            if (unlockFov) {
++                float zero = 0.0f;
++                Call(player.result, setFov, &zero);
++                fovLocked = false;
++                fovDirty.store(false);
++                float angle = 0.0f;
++                Call(camera.result, readFov, &angle);
++                std::fprintf(stderr, "[pc-camera] restored game camera FOV measured %.1f\n", angle);
++                lastCamera = camera.result;
++            } else {
++                float angle = 0.0f;
++                Call(camera.result, readFov, &angle);
++                if (angle != fov || dirty) {
++                    float wanted = fov;
++                    Call(player.result, setFov, &wanted);
++                }
++                fovLocked = true;
++                fovDirty.store(false);
++                if (dirty || camera.result != lastCamera) {
++                    Call(camera.result, readFov, &angle);
++                    std::fprintf(stderr, "[pc-camera] requested %.0f measured %.1f\n", fov, angle);
++                    lastCamera = camera.result;
++                }
++            }
++        }
++    }
++}
++
++namespace {
++void choose(Object* button) {
++    if (button == settingsButton) {
++        openUntil.store(GetTickCount64() + 2000);
++    } else {
++        SDL_Event quit{};
++        quit.type = SDL_QUIT;
++        SDL_PushEvent(&quit);
++    }
++}
++
++// Coordinates from the platform are fractions of the presented game image. Unreal's LocalToViewport
++// accounts for the active viewport, widget transforms and DPI, including the centered ultrawide HUD.
++bool boundsOf(Object* row, Point& first, Point& last) {
++    if (!row) return false;
++    struct { Geometry geom; Point size; } size{};
++    Call(row, geometry, &size.geom);
++    Call(slateLibrary, localSize, &size);
++    struct { Object* world; Geometry geom; Point local, pixel, viewport; } bounds{pauseScreen, size.geom, {}, {}, {}};
++    Call(slateLibrary, localToViewport, &bounds);
++    first = bounds.pixel;
++    bounds.local = size.size;
++    Call(slateLibrary, localToViewport, &bounds);
++    last = bounds.pixel;
++    return last.x > first.x && last.y > first.y;
++}
++
++bool contains(Object* row, Point point) {
++    Point first{}, last{};
++    return boundsOf(row, first, last) && point.x >= first.x && point.y >= first.y &&
++           point.x < last.x && point.y < last.y;
++}
++
++// Walk only the visible branch under the pointer. Slots are visited front to back so
++// a scrolled-out row or covered page cannot activate through its parent.
++Object* hitChild(Object* widget, Point point, int depth) {
++    if (!widget || depth > 48 || !widgetFlag(widget, visible) || !widgetFlag(widget, enabled) ||
++        !contains(widget, point)) return nullptr;
++    if (isA(widget, buttonClass) || NameIs(widget, "ButtonGuide_Back") || NameIs(widget, "ButtonGuide_ResetSettings")) {
++        return widget;
++    }
++    if (isA(widget, userWidgetClass)) {
++        auto* tree = field(widget, 0x268);
++        return tree ? hitChild(field(tree, 0x30), point, depth + 1) : nullptr;
++    }
++    if (isA(widget, panelClass)) {
++        auto slots = arrayAt(widget, 0x168);
++        if (slots.data && slots.count <= 2048) {
++            for (int i = slots.count - 1; i >= 0; --i) {
++                if (slots.data[i]) if (auto* hit = hitChild(field(slots.data[i], 0x30), point, depth + 1)) return hit;
++            }
++        }
++    }
++    return nullptr;
++}
++
++bool sliderPermilleAt(Object* row, Point point, bool requireInsideTrack, int& outPermille) {
++    if (!row) return false;
++    Point first{}, last{};
++    if (!boundsOf(field(row, SliderOverlay), first, last) && !boundsOf(field(row, SliderProgressImage), first, last)) {
++        return false;
++    }
++    const double width = last.x - first.x;
++    if (!(width > 0.0)) return false;
++    if (requireInsideTrack) {
++        const double margin = width * 0.04;
++        if (point.x < first.x - margin || point.x > last.x + margin) return false;
++    }
++    const double fraction = std::clamp((point.x - first.x) / width, 0.0, 1.0);
++    outPermille = static_cast<int>(std::lround(fraction * 10000.0));
++    return true;
++}
++
++Object* rowAt(double x, double y) {
++    if (!pauseScreen || !geometry || !localSize || !localToViewport || !viewportSize ||
++        !slateLibrary || !layoutLibrary) return nullptr;
++    struct { Object* world; Point size; } view{pauseScreen, {}};
++    Call(layoutLibrary, viewportSize, &view);
++    const Point point{x * view.size.x, y * view.size.y};
++    lastPointer = point;
++    if (showing) {
++        if (pcBackGuide && widgetFlag(pcBackGuide, visible) && contains(pcBackGuide, point)) return pcBackGuide;
++        for (int t = 0; t < displayedTabs; ++t) {
++            if (pcTabs[t] && widgetFlag(pcTabs[t], visible) && contains(pcTabs[t], point)) return pcTabs[t];
++        }
++        Point sFirst{}, sLast{};
++        const bool clipped = pcScrollBox && boundsOf(pcScrollBox, sFirst, sLast);
++        if (!clipped || (point.x >= sFirst.x && point.x < sLast.x && point.y >= sFirst.y && point.y < sLast.y)) {
++            for (int i = 0; i < displayed; ++i) {
++                Object* row = activeRows[i];
++                if (row && widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
++            }
++        }
++        return nullptr;
++    }
++    if (!widgetFlag(field(pauseScreen, ScreenMainOverlay), visible))
++        return hitChild(pauseScreen, point, 0);
++    for (auto* row : pauseRows) {
++        if (widgetFlag(row, visible) && widgetFlag(row, enabled) && contains(row, point)) return row;
++    }
++    return nullptr;
++}
++
++Object* tabGroup() {
++    auto* settings = pauseScreen ? field(pauseScreen, ScreenPageSettings) : nullptr;
++    return widgetFlag(settings, visible) ? field(settings, SettingsTabGroup) : nullptr;
++}
++void advanceTab() {
++    if (wantedTab < 0) return;
++    auto* group = tabGroup();
++    const auto now = GetTickCount64();
++    if (!group || now >= tabDeadline) { wantedTab = -1; return; }
++    auto tabs = arrayAt(group, 0x3b8);
++    if (!tabs.data || wantedTab >= tabs.count || tabs.count > 32) { wantedTab = -1; return; }
++    int active = static_cast<int>(std::find(tabs.data, tabs.data + tabs.count, field(group, 0x3c8)) - tabs.data);
++    if (active == wantedTab || active == tabs.count) { wantedTab = -1; return; }
++    if (active != lastTab && now >= nextTabPress) {
++        pulse(active < wantedTab ? 0x800 : 0x400);
++        nextTabPress = now + 180;
++        lastTab = active;
++    }
++}
++void nativeClick(Object* row) {
++    if (NameIs(row, "ButtonGuide_Back")) { pulse(0x2000); return; }
++    if (NameIs(row, "ButtonGuide_ResetSettings")) { pulse(0x8000); return; }
++    if (auto* group = tabGroup()) {
++        auto tabs = arrayAt(group, 0x3b8);
++        if (tabs.data && tabs.count > 0 && tabs.count <= 32) {
++            auto it = std::find(tabs.data, tabs.data + tabs.count, row);
++            if (it != tabs.data + tabs.count) {
++                wantedTab = static_cast<int>(it - tabs.data);
++                lastTab = -1;
++                tabDeadline = GetTickCount64() + 2000;
++                return;
++            }
++        }
++    }
++    Object* nav = isA(row, enumClass) ? enumNavigate : isA(row, sliderClass) ? sliderNavigate : nullptr;
++    if (nav) {
++        auto navigate = [&](bool left) {
++            struct { std::uint8_t direction; Object* result; } args{static_cast<std::uint8_t>(left ? 0 : 1), nullptr};
++            Call(row, nav, &args);
++        };
++        if (nav == enumNavigate) {
++            // EnumSettingWidget supplies separate text/image variants of its left arrow.
++            navigate(contains(field(row, EnumLeftText), lastPointer) || contains(field(row, EnumLeftImage), lastPointer));
++            return;
++        }
++        // Use the slider track geometry (Overlay_Slider, falling back to Image_Progress).
++        // The thumbnail can be collapsed even when the track is active. Support both
++        // curve-backed and linear SliderSettingWidget ranges via HandleNavigation.
++        const auto* bytes = reinterpret_cast<const std::uint8_t*>(row);
++        if (bytes[0x488] != 1) return;
++        Point first{}, last{};
++        if (!boundsOf(field(row, 0x4d0), first, last) && !boundsOf(field(row, 0x4e8), first, last)) return;
++        const double width = last.x - first.x;
++        const double margin = width * 0.02;
++        if (lastPointer.x < first.x - margin || lastPointer.x > last.x + margin) return;
++        const double fraction = std::clamp((lastPointer.x - first.x) / width, 0.0, 1.0);
++        Object* curve = field(row, 0x530);
++        if (bytes[0x515] == 1 && curve && (curve->flags & (1u << 30)) == 0) {
++            std::int32_t steps = 0;
++            std::memcpy(&steps, bytes + 0x538, sizeof(steps));
++            if (steps < 2) return;
++            const auto current = [bytes] {
++                std::int32_t step = 0;
++                std::memcpy(&step, bytes + 0x558, sizeof(step));
++                return step;
++            };
++            const int target = std::clamp<int>(static_cast<int>(std::lround(fraction * (steps - 1))), 0, steps - 1);
++            const bool left = target < current();
++            for (int i = 0; i < std::min<int>(steps, 1024); ++i) {
++                const int before = current();
++                if (before == target) break;
++                navigate(left);
++                const int after = current();
++                if (after == before || (left ? after <= target : after >= target)) break;
++            }
++            return;
++        }
++        const auto number = [bytes](int offset) {
++            double value = 0.0;
++            std::memcpy(&value, bytes + offset, sizeof(value));
++            return value;
++        };
++        const double low = number(0x518), high = number(0x520);
++        if (!(high > low)) return;
++        const double step = std::abs(number(0x528));
++        const double target = low + fraction * (high - low);
++        const bool left = target < number(0x540);
++        for (int i = 0; i < 1024; ++i) {
++            const double before = number(0x540);
++            if (std::abs(target - before) <= step * 0.5) break;
++            navigate(left);
++            const double after = number(0x540);
++            if (after == before || (left ? after <= target : after >= target)) break;
++        }
++        return;
++    }
++    const auto accept = reinterpret_cast<Accept>(HmqAccept);
++    accept(row, 1);
++    accept(row, 0);
++}
++void sendSliderPermille(int idx, Object* srow, int permille, bool sendIfSame) {
++    setSliderVisualProgress(srow, static_cast<float>(permille) / 10000.0f);
++    if (!sendIfSame && permille == lastDragPermille && !(pendingDragRow == idx && pendingDragPermille >= 0)) return;
++    if (!waiting) {
++        lastDragPermille = permille;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++        command(SetSlider, idx, permille);
++    } else {
++        pendingDragRow = idx;
++        pendingDragPermille = permille;
++    }
++}
++}
++
++bool PausePointer(double x, double y, PointerAction action) {
++    // Construct, destruct and pointer dispatch run on the game thread. A native click can
++    // synchronously destroy the screen, so never hold buttonsMutex while invoking it.
++    if (!pauseScreen) return false;
++    if (action == PointerAction::Cancel) {
++        draggingSliderRow = -1;
++        lastDragPermille = -1;
++        pendingDragRow = -1;
++        pendingDragPermille = -1;
++        bindingPress = false;
++        pressedRow = nullptr;
++        hoveredRow = nullptr;
++        return false;
++    }
++    Object* row = rowAt(x, y);
++    if (action == PointerAction::Move && showing && draggingSliderRow >= 0 && draggingSliderRow < displayed) {
++        if (Object* srow = activeRows[draggingSliderRow]) {
++            int permille = 0;
++            if (sliderPermilleAt(srow, lastPointer, false, permille)) {
++                sendSliderPermille(draggingSliderRow, srow, permille, false);
++            }
++        }
++        return true;
++    }
++    if (row != hoveredRow && draggingSliderRow < 0) {
++        hoveredRow = row;
++        if (row && showing) {
++            auto it = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++            if (it != activeRows.begin() + displayed) {
++                selectRow(static_cast<int>(it - activeRows.begin()), false);
++            } else if (focus) {
++                Call(row, focus, nullptr);
++            }
++        } else if (row && focus) {
++            Call(row, focus, nullptr);
++        }
++    }
++    if (action == PointerAction::Down) {
++        pressedRow = row;
++        bindingPress = pcState.load() == 2 && !row;
++        if (showing && row) {
++            auto rit = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++            if (rit != activeRows.begin() + displayed) {
++                const int idx = static_cast<int>(rit - activeRows.begin());
++                if (rowKinds[idx] == KindSlider) {
++                    int permille = 0;
++                    if (sliderPermilleAt(row, lastPointer, true, permille)) {
++                        draggingSliderRow = idx;
++                        sendSliderPermille(idx, row, permille, true);
++                    }
++                    return true;
++                }
++            }
++        }
++    }
++    if (action == PointerAction::Up) {
++        if (showing && draggingSliderRow >= 0) {
++            const int idx = std::exchange(draggingSliderRow, -1);
++            if (idx >= 0 && idx < displayed && activeRows[idx]) {
++                int permille = 0;
++                if (sliderPermilleAt(activeRows[idx], lastPointer, false, permille)) {
++                    sendSliderPermille(idx, activeRows[idx], permille, false);
++                }
++            }
++            pressedRow = nullptr;
++            return true;
++        }
++        auto* down = std::exchange(pressedRow, nullptr);
++        if (std::exchange(bindingPress, false) && pcState.load() == 2 && !row) {
++            command(BindMouse, selection, 1);
++            return true;
++        }
++        if (down && down == row) {
++            if (showing) {
++                if (row == pcBackGuide) {
++                    command(Back);
++                    return true;
++                }
++                auto tit = std::find(pcTabs.begin(), pcTabs.begin() + displayedTabs, row);
++                if (tit != pcTabs.begin() + displayedTabs) {
++                    command(Tab, static_cast<int>(tit - pcTabs.begin()), 0);
++                    return true;
++                }
++                auto rit = std::find(activeRows.begin(), activeRows.begin() + displayed, row);
++                if (rit != activeRows.begin() + displayed) {
++                    const int idx = static_cast<int>(rit - activeRows.begin());
++                    if (rowKinds[idx] == KindSlider) return true;
++                    int arg = 1;
++                    if (rowKinds[idx] == KindEnum &&
++                        (contains(field(row, EnumLeftText), lastPointer) || contains(field(row, EnumLeftImage), lastPointer))) {
++                        arg = -1;
++                    }
++                    command(Select, idx, arg);
++                }
++            } else if (row == settingsButton || row == quitButton) {
++                choose(row);
++            } else {
++                nativeClick(row);
++            }
++        }
++        return showing || row || down;
++    }
++    return showing || row != nullptr;
++}
++
++// UI mutations and all Unreal calls stay on the game thread.
++void TickMenu() {
++    advanceTab();
++    if (waiting) {
++        auto* m = channel();
++        if (InterlockedCompareExchange(&m->done, 0, 0) == waiting) {
++            waiting = 0;
++            if (pauseScreen) showResponse(*m);
++        }
++    }
++    if (!pauseScreen || waiting) return;
++    if (showing && pendingDragPermille >= 0 && pendingDragRow >= 0 && pendingDragRow < displayed) {
++        const int targetRow = std::exchange(pendingDragRow, -1);
++        const int targetPermille = std::exchange(pendingDragPermille, -1);
++        lastDragPermille = targetPermille;
++        command(SetSlider, targetRow, targetPermille);
++        return;
++    }
++    if (retryOpen) {
++        auto* m = channel();
++        if (m && m->state != 0) {
++            showResponse(*m);
++            if (retryOpen) return;
++        } else {
++            retryOpen = false;
++        }
++    }
++    if (openUntil.exchange(0) >= GetTickCount64() && !showing) {
++        command(Open);
++        return;
++    }
++    if (showing) {
++        if (const int wheel = queuedWheel.exchange(0); wheel != 0 && pcScrollBox && getScrollOffset && setScrollOffset) {
++            float offset = 0.0f;
++            Call(pcScrollBox, getScrollOffset, &offset);
++            offset = std::max(0.0f, offset - (static_cast<float>(wheel) / 120.0f) * 64.0f);
++            Call(pcScrollBox, setScrollOffset, &offset);
++        }
++    }
++    int key = queuedInput.exchange(0);
++    if (!showing || !key) return;
++    if (key >= 0x2000) command(BindMouse, selection, key - 0x2000);
++    else if (key >= 0x1000) command(BindKey, selection, key - 0x1000);
++    else if (key == VK_ESCAPE || key == VK_F2) command(Back);
++    else if (key == 'Q' || key == 'E') {
++        if (displayedTabs > 0) {
++            const int next = (activeTabIndex + (key == 'E' ? 1 : displayedTabs - 1)) % displayedTabs;
++            command(Tab, next, 0);
++        }
++    } else if (key == VK_UP || key == VK_DOWN) {
++        if (displayed > 0) selectRow((selection + (key == VK_DOWN ? 1 : displayed - 1)) % displayed, true);
++    } else {
++        command(Select, selection, key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : 0);
++    }
++}
++
++bool InSettings() { return pcState.load() != 0; }
++unsigned MenuButtons() {
++    const auto now = GetTickCount64();
++    if (now < pauseUntil.load() && !hasPause.load()) return 8;
++    return now < pulseUntil.load() ? pulseButton.load() : 0;
++}
++
++bool MenuMessage(unsigned msg, std::uintptr_t wp, std::intptr_t lp) {
++    const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
++    const bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
++    if ((down && !(lp & (1LL << 30))) || msg == WM_XBUTTONDOWN) {
++        NotifyInputSource(true);
++    }
++    if (wp == VK_F2 && (down || up) && installed.load()) {
++        if (down && !(lp & (1LL << 30))) {
++            if (InSettings()) queuedInput.store(VK_ESCAPE);
++            else {
++                openUntil.store(GetTickCount64() + 2500);
++                if (!hasPause.load()) pauseUntil.store(GetTickCount64() + 400);
++            }
++        }
++        return true;
++    }
++    const int state = pcState.load();
++    if (!state) return false;
++    if (state == 1 && msg == WM_MOUSEWHEEL) {
++        queuedWheel.fetch_add(static_cast<short>(HIWORD(wp)));
++        return true;
++    }
++    if (state == 2 && (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN)) {
++        queuedInput.store(0x2000 + (msg == WM_RBUTTONDOWN ? 2 :
++                           msg == WM_MBUTTONDOWN ? 3 : HIWORD(wp) == XBUTTON1 ? 4 : 5));
++        return true;
++    }
++    if (!down && !up) return false;
++    if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
++        if (wp == VK_F4 || wp == VK_TAB) return false;
++    }
++    if (state != 2 && wp != VK_ESCAPE && wp != VK_UP && wp != VK_DOWN && wp != VK_LEFT &&
++        wp != VK_RIGHT && wp != VK_RETURN && wp != VK_SPACE && wp != 'Q' && wp != 'E') return false;
++    if (down && !(lp & (1LL << 30))) {
++        if (state == 2 && wp != VK_ESCAPE) queuedInput.store(0x1000 + ((lp >> 16) & 511));
++        else if (wp == VK_ESCAPE || wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT ||
++                 wp == VK_RETURN || wp == 'Q' || wp == 'E')
++            queuedInput.store(static_cast<int>(wp));
++        else if (wp == VK_SPACE) queuedInput.store(VK_RETURN);
++    }
++    return true;
++}
++
++void Pad(std::uint32_t buttons) {
++    Install();
++    const auto pressed = buttons & ~lastButtons;
++    const bool confirm = (pressed & PadCross) != 0;
++    lastButtons = buttons;
++    if (pcState.load()) {
++        if (pressed & (0x2000 | 8)) queuedInput.store(VK_ESCAPE);
++        else if (pressed & PadCross) queuedInput.store(VK_RETURN);
++        else if (pressed & 0x10) queuedInput.store(VK_UP);
++        else if (pressed & 0x40) queuedInput.store(VK_DOWN);
++        else if (pressed & 0x80) queuedInput.store(VK_LEFT);
++        else if (pressed & 0x20) queuedInput.store(VK_RIGHT);
++        else if (pressed & 0x400) queuedInput.store('Q');
++        else if (pressed & 0x800) queuedInput.store('E');
++        return;
++    }
++    if (!confirm || !installed.load()) return;
++    std::lock_guard lock(buttonsMutex);
++    for (auto* row : {settingsButton, quitButton}) {
++        if (!row) continue;
++        std::uint32_t focused = 0;
++        std::memcpy(&focused, reinterpret_cast<const std::uint8_t*>(row) + ButtonFocused, sizeof(focused));
++        if (focused) { choose(row); break; }
++    }
++}
++} // namespace GameUi
++
++namespace {
++namespace Prompts {
++
++constexpr std::uintptr_t ImportBufferAsTexture = 0x4a3a9e0;
++constexpr std::uintptr_t SetBrushResource = 0x1660ac8;
++using ImportBufferFn = Object* APS5_VABI (*)(const void* data, std::int64_t size);
++using SetResourceFn = void APS5_VABI (*)(Object* image, Object* resource);
++
++enum SlotId {
++    SlotCross = 0, SlotCrossBw, SlotCircle, SlotSquare, SlotTriangle,
++    SlotL1, SlotL2, SlotL3, SlotR1, SlotR2, SlotR3,
++    SlotUp, SlotDown, SlotLeft, SlotRight,
++    SlotLeftAnalogue, SlotRightAnalogue, SlotOptions, SlotTouchPad,
++    SlotCount
++};
++
++struct TrackedSlot {
++    const char* assetName;
++    const char* actionName;
++    std::uint16_t psCode;
++    const char* defaultIcon;
++    std::uint16_t defaultKbCode;
++    Object* psTex = nullptr;
++    std::int32_t psSerial = 0;
++};
++
++struct ActiveSlot {
++    std::string iconFile;
++    std::uint16_t kbCode = 0;
++    Object* kbTex = nullptr;
++};
++
++struct SwappedWidget {
++    Object* widget = nullptr;
++    std::int32_t serial = 0;
++    int slot = -1;
++    std::string overrideIcon;
++    double origW = 0.0;
++    double origH = 0.0;
++    bool sized = false;
++    bool warnedMiss = false;
++};
++
++struct VisualCodeEntry {
++    std::uint32_t index = 0;
++    std::int32_t psCode = 0;
++    int slot = -1;
++};
++
++struct IconEntry {
++    std::string file;
++    Object* tex = nullptr;
++    std::int32_t serial = 0;
++};
++
++bool initAttempted = false;
++bool prologuesVerified = false;
++bool effectiveInitialized = false;
++bool effectiveUseKbm = false;
++bool bindingsLoaded = false;
++std::string iconsDir;
++std::string inputIniPath;
++FILETIME lastIniWrite{};
++ULONGLONG lastIniSize = 0;
++ULONGLONG nextIniCheckTick = 0;
++ULONGLONG nextScanTick = 0;
++ULONGLONG nextDiscoveryTick = 0;
++const char* padScriptEnv = std::getenv("APS5_PAD_INPUT_FILE");
++FILETIME lastPadScriptWrite{};
++bool padHeaderInitialized = false;
++std::string lastPadHeader;
++ULONGLONG nextPadScriptTick = 0;
++
++Object *promptImageClass = nullptr, *promptHmqImageClass = nullptr, *promptButtonGuideClass = nullptr, *promptSetDesiredSize = nullptr;
++Object *promptLocalSize = nullptr, *promptSlateLibrary = nullptr, *promptGeometry = nullptr;
++
++std::array<TrackedSlot, SlotCount> slots{{
++    {"T_Icon_DS5_Cross",         "Cross",      0xE003, "keyboard_space.png",       0xE1F7},
++    {"T_Icon_Cross_BW",          "Cross",      0x0000, "keyboard_space.png",       0xE1F7},
++    {"T_Icon_DS5_Circle",        "Circle",     0xE002, "keyboard_escape.png",      0xE1FC},
++    {"T_Icon_DS5_Square",        "Square",     0xE000, "keyboard_f.png",           0xE1B2},
++    {"T_Icon_DS5_Triangle",      "Triangle",   0xE001, "keyboard_e.png",           0xE1B1},
++    {"T_Icon_DS5_L1",            "L1",         0xE004, "keyboard_shift.png",       0xE1F5},
++    {"T_Icon_DS5_L2",            "L2",         0xE005, "keyboard_ctrl.png",        0xE1EB},
++    {"T_Icon_DS5_L3",            "L3",         0xE020, "keyboard_v.png",           0xE1C2},
++    {"T_Icon_DS5_R1",            "R1",         0xE006, "mouse_right.png",          0xE204},
++    {"T_Icon_DS5_R2",            "R2",         0xE007, "mouse_left.png",           0xE203},
++    {"T_Icon_DS5_R3",            "R3",         0xE021, "keyboard_r.png",           0xE1BE},
++    {"T_Icon_DS5_Up",            "Up",         0xE010, "keyboard_arrow_up.png",    0xE1E5},
++    {"T_Icon_DS5_Down",          "Down",       0xE013, "keyboard_arrow_down.png",  0xE1E2},
++    {"T_Icon_DS5_Left",          "Left",       0xE012, "keyboard_arrow_left.png",  0xE1E3},
++    {"T_Icon_DS5_Right",         "Right",      0xE011, "keyboard_arrow_right.png", 0xE1E4},
++    {"T_Icon_DS5_Left_Analogue", "_LeftStick", 0x0000, "wasd.png",                 0x0000},
++    {"T_Icon_DS5_Right_Analogue","_RightStick",0xE008, "mouse_move.png",           0xE208},
++    {"T_Icon_DS5_Options",       "Options",    0xE019, "keyboard_escape.png",      0xE1FC},
++    {"T_Icon_DS5_Touch_Pad",     "TouchRight", 0xE018, "keyboard_tab.png",         0xE1F8},
++}};
++std::array<ActiveSlot, SlotCount> active{};
++std::vector<SwappedWidget> swapped{};
++std::unordered_map<std::string, IconEntry> loadedIcons;
++std::unordered_map<std::uintptr_t, std::string> pcOverrides;
++
++Object* visualsAsset = nullptr;
++std::int32_t visualsSerial = 0;
++std::vector<VisualCodeEntry> visualCodes;
++
++bool isValidObj(const Object* obj, std::int32_t serial = 0) {
++    if (!obj || !Readable(reinterpret_cast<std::uintptr_t>(obj), sizeof(Object))) return false;
++    if (!Readable(ObjectArray, sizeof(Chunks))) return false;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return false;
++    const auto& item = array->objects[idx / 65536][idx % 65536];
++    if (item.object != obj) return false;
++    if (serial != 0 && item.serial != serial) return false;
++    return (item.flags & 0x10200000) == 0;
++}
++
++std::int32_t serialOf(const Object* obj) {
++    if (!obj) return 0;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return 0;
++    return array->objects[idx / 65536][idx % 65536].serial;
++}
++
++void rootObject(Object* obj) {
++    if (!obj) return;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    const std::int32_t idx = static_cast<std::int32_t>(obj->index);
++    if (idx < 0 || idx >= array->count || !array->objects) return;
++    auto& item = array->objects[idx / 65536][idx % 65536];
++    if (item.object == obj) {
++        InterlockedOr(reinterpret_cast<volatile LONG*>(&item.flags), 0x40000000);
++    }
++}
++
++std::string trim(std::string_view sv) {
++    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
++    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
++    return std::string(sv);
++}
++
++std::string lowerAscii(std::string_view sv) {
++    std::string out(sv);
++    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++    return out;
++}
++
++bool mapSourceToPrompt(std::string_view src, std::string& outIcon, std::uint16_t& outCode) {
++    const std::size_t colon = src.find(':');
++    if (colon == std::string_view::npos) return false;
++    const std::string kind = lowerAscii(trim(src.substr(0, colon)));
++    const std::string name = trim(src.substr(colon + 1));
++    const std::string lname = lowerAscii(name);
++    if (kind == "mouse") {
++        struct M { const char* k; const char* f; std::uint16_t c; };
++        static constexpr M table[] = {
++            {"left", "mouse_left.png", 0xE203}, {"right", "mouse_right.png", 0xE204},
++            {"middle", "mouse_scroll.png", 0xE205}, {"x1", "mouse_side_back.png", 0xE20D},
++            {"x2", "mouse_side_forward.png", 0xE20E},
++        };
++        for (const auto& e : table) if (lname == e.k) { outIcon = e.f; outCode = e.c; return true; }
++        return false;
++    }
++    if (kind != "key") return false;
++    if (lname.size() == 1 && lname[0] >= 'a' && lname[0] <= 'z') {
++        outIcon = std::string("keyboard_") + lname[0] + ".png";
++        outCode = static_cast<std::uint16_t>(0xE1AD + (lname[0] - 'a'));
++        return true;
++    }
++    if (lname.size() == 1 && lname[0] >= '0' && lname[0] <= '9') {
++        outIcon = std::string("keyboard_") + lname[0] + ".png";
++        const int digitOrder = (lname[0] == '0') ? 9 : (lname[0] - '1');
++        outCode = static_cast<std::uint16_t>(0xE1A3 + digitOrder);
++        return true;
++    }
++    if (lname.size() >= 2 && lname[0] == 'f') {
++        int fn = 0;
++        for (std::size_t i = 1; i < lname.size(); ++i) {
++            if (!std::isdigit(static_cast<unsigned char>(lname[i]))) { fn = 0; break; }
++            fn = fn * 10 + (lname[i] - '0');
++        }
++        if (fn >= 1 && fn <= 12) {
++            outIcon = "keyboard_f" + std::to_string(fn) + ".png";
++            outCode = 0;
++            return true;
++        }
++    }
++    if (lname.rfind("keypad ", 0) == 0 && lname.size() == 8 && lname[7] >= '0' && lname[7] <= '9') {
++        outIcon = std::string("keyboard_") + lname[7] + ".png";
++        outCode = static_cast<std::uint16_t>(0xE212 + (lname[7] - '0'));
++        return true;
++    }
++    struct K { const char* k; const char* f; std::uint16_t c; };
++    static constexpr K specials[] = {
++        {"space", "keyboard_space.png", 0xE1F7}, {"return", "keyboard_enter.png", 0xE1FB},
++        {"enter", "keyboard_enter.png", 0xE1FB}, {"escape", "keyboard_escape.png", 0xE1FC},
++        {"esc", "keyboard_escape.png", 0xE1FC}, {"tab", "keyboard_tab.png", 0xE1F8},
++        {"left shift", "keyboard_shift.png", 0xE1F5}, {"right shift", "keyboard_shift.png", 0xE1F6},
++        {"left ctrl", "keyboard_ctrl.png", 0xE1EB}, {"right ctrl", "keyboard_ctrl.png", 0xE1EC},
++        {"left alt", "keyboard_alt.png", 0xE1DF}, {"right alt", "keyboard_alt.png", 0xE1E0},
++        {"backspace", "keyboard_backspace.png", 0xE1E7}, {"capslock", "keyboard_capslock.png", 0xE1E8},
++        {"up", "keyboard_arrow_up.png", 0xE1E5}, {"down", "keyboard_arrow_down.png", 0xE1E2},
++        {"left", "keyboard_arrow_left.png", 0xE1E3}, {"right", "keyboard_arrow_right.png", 0xE1E4},
++        {"insert", "keyboard_insert.png", 0xE226}, {"delete", "keyboard_delete.png", 0xE223},
++        {"home", "keyboard_home.png", 0xE225}, {"end", "keyboard_end.png", 0xE224},
++        {"pageup", "keyboard_page_up.png", 0xE228}, {"pagedown", "keyboard_page_down.png", 0xE227},
++        {"keypad enter", "keyboard_numpad_enter.png", 0xE21D}, {"keypad +", "keyboard_numpad_plus.png", 0xE220},
++        {"keypad -", "keyboard_minus.png", 0xE21F}, {"keypad *", "keyboard_asterisk.png", 0xE222},
++        {"keypad /", "keyboard_slash_forward.png", 0xE221}, {"keypad .", "keyboard_period.png", 0xE21C},
++        {"-", "keyboard_minus.png", 0xE1ED}, {"=", "keyboard_equals.png", 0xE1EF},
++        {"[", "keyboard_bracket_open.png", 0xE1FA}, {"]", "keyboard_bracket_close.png", 0xE1E9},
++        {";", "keyboard_semicolon.png", 0xE1F4}, {"'", "keyboard_apostrophe.png", 0xE1E1},
++        {"`", "keyboard_tilde.png", 0xE1F2}, {"\\", "keyboard_slash_back.png", 0xE1E6},
++        {",", "keyboard_comma.png", 0xE1EA}, {".", "keyboard_period.png", 0xE1EE},
++        {"/", "keyboard_slash_forward.png", 0xE1F0},
++    };
++    for (const auto& e : specials) if (lname == e.k) { outIcon = e.f; outCode = e.c; return true; }
++    return false;
++}
++
++Object* textureForIcon(const std::string& filename) {
++    if (iconsDir.empty() || filename.empty()) return nullptr;
++    auto it = loadedIcons.find(filename);
++    if (it != loadedIcons.end()) {
++        if (it->second.tex && isValidObj(it->second.tex, it->second.serial)) return it->second.tex;
++    }
++    const std::string path = iconsDir + "/" + filename;
++    std::ifstream in(path, std::ios::binary | std::ios::ate);
++    if (!in) return nullptr;
++    const std::streamsize len = in.tellg();
++    if (len <= 8 || len > 4 * 1024 * 1024) return nullptr;
++    in.seekg(0);
++    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(len));
++    if (!in.read(reinterpret_cast<char*>(bytes.data()), len)) return nullptr;
++    Object* tex = reinterpret_cast<ImportBufferFn>(ImportBufferAsTexture)(bytes.data(), static_cast<std::int64_t>(bytes.size()));
++    if (!tex) return nullptr;
++    rootObject(tex);
++    loadedIcons[filename] = {filename, tex, serialOf(tex)};
++    return tex;
++}
++
++bool reloadBindingsIfChanged() {
++    if (inputIniPath.empty()) {
++        if (const char* env = std::getenv("SAROS_INPUT_FILE"); env && *env) {
++            inputIniPath = env;
++        } else {
++            char exePath[MAX_PATH]{};
++            if (GetModuleFileNameA(nullptr, exePath, MAX_PATH)) {
++                std::string p(exePath);
++                const std::size_t slash = p.find_last_of("\\/");
++                inputIniPath = (slash != std::string::npos ? p.substr(0, slash + 1) : "") + "anyps5-input.ini";
++            }
++        }
++    }
++    WIN32_FILE_ATTRIBUTE_DATA fad{};
++    if (!GetFileAttributesExA(inputIniPath.c_str(), GetFileExInfoStandard, &fad)) {
++        if (!bindingsLoaded) {
++            for (int i = 0; i < SlotCount; ++i) {
++                active[i].iconFile = slots[i].defaultIcon;
++                active[i].kbCode = slots[i].defaultKbCode;
++                active[i].kbTex = nullptr;
++            }
++            bindingsLoaded = true;
++            return true;
++        }
++        return false;
++    }
++    const ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
++    if (bindingsLoaded && fad.ftLastWriteTime.dwLowDateTime == lastIniWrite.dwLowDateTime &&
++        fad.ftLastWriteTime.dwHighDateTime == lastIniWrite.dwHighDateTime && sz == lastIniSize) {
++        return false;
++    }
++    lastIniWrite = fad.ftLastWriteTime;
++    lastIniSize = sz;
++    bindingsLoaded = true;
++
++    for (int i = 0; i < SlotCount; ++i) {
++        active[i].iconFile.clear();
++        active[i].kbCode = 0;
++        active[i].kbTex = nullptr;
++    }
++    std::string moveU, moveL, moveD, moveR;
++    std::ifstream in(inputIniPath);
++    std::string line;
++    while (std::getline(in, line)) {
++        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
++            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
++            line.erase(0, 3);
++        }
++        const std::size_t hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        const std::size_t eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string action = trim(std::string_view(line).substr(0, eq));
++        const std::string source = trim(std::string_view(line).substr(eq + 1));
++        if (action == "LeftStickUp" && moveU.empty()) moveU = lowerAscii(source);
++        else if (action == "LeftStickLeft" && moveL.empty()) moveL = lowerAscii(source);
++        else if (action == "LeftStickDown" && moveD.empty()) moveD = lowerAscii(source);
++        else if (action == "LeftStickRight" && moveR.empty()) moveR = lowerAscii(source);
++
++        for (int i = 0; i < SlotCount; ++i) {
++            if (active[i].iconFile.empty() && action == slots[i].actionName) {
++                std::string icon;
++                std::uint16_t code = 0;
++                if (mapSourceToPrompt(source, icon, code)) {
++                    active[i].iconFile = std::move(icon);
++                    active[i].kbCode = code;
++                }
++            }
++        }
++    }
++    if (moveU == "key:w" && moveL == "key:a" && moveD == "key:s" && moveR == "key:d") {
++        active[SlotLeftAnalogue].iconFile = "wasd.png";
++    } else if (moveU == "key:up" && moveL == "key:left" && moveD == "key:down" && moveR == "key:right") {
++        active[SlotLeftAnalogue].iconFile = "keyboard_arrows_all.png";
++    } else {
++        active[SlotLeftAnalogue].iconFile = (!moveU.empty() || !moveL.empty() || !moveD.empty() || !moveR.empty()) ? "keyboard.png" : "wasd.png";
++    }
++    active[SlotRightAnalogue].iconFile = "mouse_move.png";
++    active[SlotRightAnalogue].kbCode = 0xE208;
++    for (int i = 0; i < SlotCount; ++i) {
++        if (active[i].iconFile.empty()) {
++            active[i].iconFile = slots[i].defaultIcon;
++            active[i].kbCode = slots[i].defaultKbCode;
++        }
++        active[i].kbTex = nullptr;
++    }
++    std::fprintf(stderr, "[pc-prompts] loaded bindings from %s (Circle=%s Square=%s Cross=%s L1=%s R1=%s)\n",
++                 inputIniPath.c_str(), active[SlotCircle].iconFile.c_str(), active[SlotSquare].iconFile.c_str(),
++                 active[SlotCross].iconFile.c_str(), active[SlotL1].iconFile.c_str(), active[SlotR1].iconFile.c_str());
++    return true;
++}
++
++void pollPadScriptForControllerInput() {
++    if (!padScriptEnv || !*padScriptEnv) return;
++    const ULONGLONG now = GetTickCount64();
++    if (now < nextPadScriptTick) return;
++    nextPadScriptTick = now + 80;
++    WIN32_FILE_ATTRIBUTE_DATA fad{};
++    if (!GetFileAttributesExA(padScriptEnv, GetFileExInfoStandard, &fad)) {
++        if (!padHeaderInitialized) {
++            padHeaderInitialized = true;
++            lastPadHeader = "<missing>";
++        }
++        return;
++    }
++    if (padHeaderInitialized &&
++        fad.ftLastWriteTime.dwLowDateTime == lastPadScriptWrite.dwLowDateTime &&
++        fad.ftLastWriteTime.dwHighDateTime == lastPadScriptWrite.dwHighDateTime) {
++        return;
++    }
++    lastPadScriptWrite = fad.ftLastWriteTime;
++    std::ifstream in(padScriptEnv);
++    std::string headerLine;
++    if (!std::getline(in, headerLine)) return;
++    if (!padHeaderInitialized) {
++        padHeaderInitialized = true;
++        lastPadHeader = headerLine;
++        return;
++    }
++    if (headerLine != lastPadHeader) {
++        lastPadHeader = headerLine;
++        lastInputKbm.store(false, std::memory_order_release);
++    }
++}
++
++bool ensurePrologues() {
++    if (prologuesVerified) return true;
++    static constexpr std::array<std::uint8_t, 8> importHead{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56};
++    static constexpr std::array<std::uint8_t, 8> brushHead{0x48, 0x39, 0xb7, 0xa8, 0x01, 0x00, 0x00, 0x74};
++    if (!SarosNativeScale::executableSignatures().valid ||
++        !Readable(ImportBufferAsTexture, importHead.size()) || !Readable(SetBrushResource, brushHead.size()) ||
++        std::memcmp(reinterpret_cast<const void*>(ImportBufferAsTexture), importHead.data(), importHead.size()) != 0 ||
++        std::memcmp(reinterpret_cast<const void*>(SetBrushResource), brushHead.data(), brushHead.size()) != 0) {
++        return false;
++    }
++    prologuesVerified = true;
++    return true;
++}
++
++// Engine classes and functions the prompt code calls, found by the object pass below (tickScan) like Find() would.
++struct PendingLookup {
++    const char* name;
++    const char* outer;
++    const char* type;
++    Object** target;
++};
++
++std::array<PendingLookup, 7> promptLookups{{
++    {"Image", "", "Class", &promptImageClass},
++    {"HmqImage", "", "Class", &promptHmqImageClass},
++    {"ButtonGuideWidget", "", "Class", &promptButtonGuideClass},
++    {"SetDesiredSizeOverride", "Image", "Function", &promptSetDesiredSize},
++    {"GetLocalSize", "SlateBlueprintLibrary", "Function", &promptLocalSize},
++    {"Default__SlateBlueprintLibrary", "", "SlateBlueprintLibrary", &promptSlateLibrary},
++    {"GetCachedGeometry", "Widget", "Function", &promptGeometry},
++}};
++
++// Codepoints of the KeyVisuals asset and slot textures it names. No object scan here: the asset itself and the
++// textures by name are found by the object pass.
++bool resolveVisualCodes() {
++    if (!promptImageClass && !promptHmqImageClass) return false;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    if (!Readable(ObjectArray, sizeof(Chunks)) || !array->objects) return false;
++    if (visualsAsset && Readable(reinterpret_cast<std::uintptr_t>(visualsAsset), 0x80)) {
++        const auto* assetBytes = reinterpret_cast<const std::uint8_t*>(visualsAsset);
++        std::uintptr_t dataPtr = 0;
++        std::int32_t num = 0, maxNum = 0;
++        std::memcpy(&dataPtr, assetBytes + 0x30, sizeof(dataPtr));
++        std::memcpy(&num, assetBytes + 0x38, sizeof(num));
++        std::memcpy(&maxNum, assetBytes + 0x3c, sizeof(maxNum));
++        if (dataPtr && num > 0 && num <= 512 && maxNum >= num && Readable(dataPtr, static_cast<std::size_t>(num) * 0x110)) {
++            if (visualCodes.empty()) {
++                for (std::int32_t i = 0; i < num; ++i) {
++                    std::int32_t code = 0;
++                    std::memcpy(&code, reinterpret_cast<const std::uint8_t*>(dataPtr) + static_cast<std::size_t>(i) * 0x110 + 0x20, sizeof(code));
++                    if (code >= 0xE000 && code <= 0xE0FF) {
++                        for (int s = 0; s < SlotCount; ++s) {
++                            if (slots[s].psCode && code == static_cast<std::int32_t>(slots[s].psCode)) {
++                                visualCodes.push_back({static_cast<std::uint32_t>(i), code, s});
++                                break;
++                            }
++                        }
++                    }
++                }
++                std::fprintf(stderr, "[pc-prompts] indexed %zu KeyVisuals codepoints\n", visualCodes.size());
++            }
++            for (const auto& vc : visualCodes) {
++                if (slots[vc.slot].psTex || static_cast<std::int32_t>(vc.index) >= num) continue;
++                std::int32_t objIdx = -1, objSer = 0;
++                const auto* softPtr = reinterpret_cast<const std::uint8_t*>(dataPtr) + static_cast<std::size_t>(vc.index) * 0x110 + 0x28;
++                std::memcpy(&objIdx, softPtr, sizeof(objIdx));
++                std::memcpy(&objSer, softPtr + 4, sizeof(objSer));
++                if (objIdx >= 0 && objIdx < array->count && objSer != 0) {
++                    const auto& item = array->objects[objIdx / 65536][objIdx % 65536];
++                    if (item.object && item.serial == objSer && (item.flags & 0x10200000) == 0 &&
++                        item.object->type && NameIs(item.object->type, "Texture2D")) {
++                        slots[vc.slot].psTex = item.object;
++                        slots[vc.slot].psSerial = objSer;
++                        rootObject(item.object);
++                        std::fprintf(stderr, "[pc-prompts] resolved %s from KeyVisuals -> %s\n",
++                                     slots[vc.slot].actionName, NameStr(item.object).c_str());
++                    }
++                }
++            }
++        }
++    }
++    for (int s = 0; s < SlotCount; ++s) {
++        if (slots[s].psTex) return true;
++    }
++    return false;
++}
++
++void syncVisualCodes(bool useKbm) {
++    if (!visualsAsset || visualCodes.empty() || !isValidObj(visualsAsset, visualsSerial)) return;
++    if (!Readable(reinterpret_cast<std::uintptr_t>(visualsAsset), 0x48)) return;
++    const auto* assetBytes = reinterpret_cast<const std::uint8_t*>(visualsAsset);
++    std::uintptr_t dataPtr = 0;
++    std::int32_t num = 0;
++    std::memcpy(&dataPtr, assetBytes + 0x30, sizeof(dataPtr));
++    std::memcpy(&num, assetBytes + 0x38, sizeof(num));
++    if (!dataPtr || num <= 0 || num > 512 || !Readable(dataPtr, static_cast<std::size_t>(num) * 0x110)) return;
++    for (const auto& vc : visualCodes) {
++        if (static_cast<std::int32_t>(vc.index) >= num) continue;
++        std::int32_t targetCode = vc.psCode;
++        if (useKbm && active[vc.slot].kbCode != 0) targetCode = static_cast<std::int32_t>(active[vc.slot].kbCode);
++        auto* codeAddr = reinterpret_cast<std::uint8_t*>(dataPtr) + static_cast<std::size_t>(vc.index) * 0x110 + 0x20;
++        std::int32_t current = 0;
++        std::memcpy(&current, codeAddr, sizeof(current));
++        if (current != targetCode) std::memcpy(codeAddr, &targetCode, sizeof(targetCode));
++    }
++}
++
++void collectPcMenuOverrides() {
++    if (!pcMenu || !isValidObj(pcMenu)) return;
++    if (pcBackGuide && isValidObj(pcBackGuide)) {
++        if (Object* backImg = field(pcBackGuide, 0x388)) {
++            pcOverrides[reinterpret_cast<std::uintptr_t>(backImg)] = "keyboard_escape.png";
++        }
++    }
++    Object* overlayContent = field(pcMenu, SettingsOverlayContent);
++    Object* btnGuides = field(pcMenu, SettingsButtonGuides);
++    Object* tabGroup = field(pcMenu, SettingsTabGroup);
++    Object* tabBox = (tabGroup && isValidObj(tabGroup)) ? field(tabGroup, TabGroupTabsBox) : nullptr;
++    walkWidgets(pcMenu, 0, [&](Object* w, int) {
++        if (w == overlayContent || w == btnGuides || w == pcBackGuide || w == tabBox) return false;
++        if ((promptImageClass && isA(w, promptImageClass)) || (promptHmqImageClass && isA(w, promptHmqImageClass))) {
++            Object* res = field(w, ImageResourceOffset);
++            if (res == slots[SlotL1].psTex || (active[SlotL1].kbTex && res == active[SlotL1].kbTex)) {
++                pcOverrides[reinterpret_cast<std::uintptr_t>(w)] = "keyboard_q.png";
++            } else if (res == slots[SlotR1].psTex || (active[SlotR1].kbTex && res == active[SlotR1].kbTex)) {
++                pcOverrides[reinterpret_cast<std::uintptr_t>(w)] = "keyboard_e.png";
++            }
++        }
++        return true;
++    });
++}
++
++int findSlotByPsTex(Object* tex) {
++    if (!tex) return -1;
++    for (int s = 0; s < SlotCount; ++s) {
++        if (slots[s].psTex == tex) return s;
++    }
++    return -1;
++}
++
++bool isOurKbTex(Object* tex) {
++    if (!tex) return false;
++    for (const auto& [_, entry] : loadedIcons) {
++        if (entry.tex == tex) return true;
++    }
++    return false;
++}
++
++SwappedWidget* findOrTrackWidget(Object* img, int slot) {
++    for (auto& sw : swapped) {
++        if (sw.widget == img) {
++            if (slot >= 0) sw.slot = slot;
++            return &sw;
++        }
++    }
++    if (slot < 0) return nullptr;
++    SwappedWidget entry{};
++    entry.widget = img;
++    entry.serial = serialOf(img);
++    entry.slot = slot;
++    swapped.push_back(entry);
++    return &swapped.back();
++}
++
++void applyWidgetPrompt(SwappedWidget& sw, bool useKbm) {
++    Object* img = sw.widget;
++    if (!isValidObj(img, sw.serial)) return;
++    if (sw.slot < 0 || sw.slot >= SlotCount || !isValidObj(slots[sw.slot].psTex, slots[sw.slot].psSerial)) return;
++    if (!Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) return;
++    Object* currentRes = field(img, ImageResourceOffset);
++    if (currentRes != slots[sw.slot].psTex && !isOurKbTex(currentRes)) {
++        return; // Widget now displays an unrelated non-prompt texture.
++    }
++
++    std::string wantedIcon = active[sw.slot].iconFile;
++    if (auto oit = pcOverrides.find(reinterpret_cast<std::uintptr_t>(img)); oit != pcOverrides.end()) {
++        sw.overrideIcon = oit->second;
++        wantedIcon = oit->second;
++    } else {
++        sw.overrideIcon.clear();
++    }
++
++    Object* targetTex = slots[sw.slot].psTex;
++    if (useKbm) {
++        if (sw.overrideIcon.empty() && active[sw.slot].kbTex && isValidObj(active[sw.slot].kbTex)) {
++            targetTex = active[sw.slot].kbTex;
++        } else {
++            Object* loaded = textureForIcon(wantedIcon);
++            if (!loaded) {
++                if (!sw.warnedMiss) {
++                    sw.warnedMiss = true;
++                    std::fprintf(stderr, "[pc-prompts] missing icon texture for %s (%s)\n",
++                                 slots[sw.slot].assetName, wantedIcon.c_str());
++                }
++                return;
++            }
++            if (sw.overrideIcon.empty()) active[sw.slot].kbTex = loaded;
++            targetTex = loaded;
++        }
++    }
++
++    if (currentRes != targetTex) {
++        reinterpret_cast<SetResourceFn>(SetBrushResource)(img, targetTex);
++    }
++
++    if (promptSetDesiredSize && promptLocalSize && promptSlateLibrary && promptGeometry) {
++        static std::array<bool, SlotCount> loggedSlotSize{};
++        if (!sw.sized) {
++            struct { Geometry geom; Point size; } ls{};
++            Call(img, promptGeometry, &ls.geom);
++            Call(promptSlateLibrary, promptLocalSize, &ls);
++            if (ls.size.y > 4.0 && ls.size.y < 256.0 && ls.size.x > 4.0) {
++                if (!loggedSlotSize[sw.slot]) {
++                    loggedSlotSize[sw.slot] = true;
++                    std::fprintf(stderr, "[pc-prompts] slot %s localSize=%.1fx%.1f\n",
++                                 slots[sw.slot].assetName, ls.size.x, ls.size.y);
++                }
++                if (useKbm && ls.size.x > ls.size.y * 1.25) {
++                    sw.origW = ls.size.x;
++                    sw.origH = ls.size.y;
++                    sw.sized = true;
++                    Point square{sw.origH, sw.origH};
++                    Call(img, promptSetDesiredSize, &square);
++                }
++            }
++        } else {
++            Point targetSize = useKbm ? Point{sw.origH, sw.origH} : Point{sw.origW, sw.origH};
++            Call(img, promptSetDesiredSize, &targetSize);
++        }
++    }
++}
++
++// The prompt widgets, the slot textures, the KeyVisuals asset and the engine classes are found by one pass over the
++// engine's object array that is spread over frames: each tick reads objects for a small time budget
++// (SAROS_PROMPT_SCAN_US, default 400 us) and sorts them by their class, remembered per class for the pass. The pass
++// runs on the game thread, where the array's objects are alive, so it makes no system call per object.
++// Before, the whole array was read with a VirtualQuery per object every 150 ms (and again every second while an
++// icon was missing): 60-80 ms of the game thread each time, a hitch every ~156 ms in gameplay and menus.
++enum : std::uint8_t { KindImage = 1, KindButtonGuide = 2, KindTexture2D = 4 };
++
++struct PromptScan {
++    std::int32_t cursor = 0;
++    std::unordered_map<const Object*, std::uint8_t> kinds;
++    LARGE_INTEGER passStart{};
++    LONGLONG busy = 0;
++    LONGLONG longestTick = 0;
++    std::int32_t ticks = 0;
++    std::uint64_t passes = 0;
++    ULONGLONG nextReport = 0;
++} promptScan;
++
++LONGLONG qpcFrequency() {
++    static const LONGLONG frequency = [] {
++        LARGE_INTEGER f{};
++        QueryPerformanceFrequency(&f);
++        return f.QuadPart;
++    }();
++    return frequency;
++}
++
++LONGLONG scanBudget() {
++    static const LONGLONG budget = [] {
++        long us = 400;
++        if (const char* value = std::getenv("SAROS_PROMPT_SCAN_US")) {
++            char* end = nullptr;
++            const long parsed = std::strtol(value, &end, 10);
++            if (end != value && parsed >= 50 && parsed <= 20000) us = parsed;
++        }
++        return qpcFrequency() * us / 1000000;
++    }();
++    return budget;
++}
++
++double qpcMs(LONGLONG ticks) {
++    return static_cast<double>(ticks) * 1000.0 / static_cast<double>(qpcFrequency());
++}
++
++bool lookupsPending() {
++    for (const auto& lookup : promptLookups) {
++        if (!*lookup.target) return true;
++    }
++    return false;
++}
++
++bool slotTextureMissing() {
++    for (const auto& slot : slots) {
++        if (!slot.psTex) return true;
++    }
++    return false;
++}
++
++std::uint8_t classKind(Object* type) {
++    const auto it = promptScan.kinds.find(type);
++    if (it != promptScan.kinds.end()) return it->second;
++    std::uint8_t kind = 0;
++    int depth = 0;
++    for (Object* cls = type; cls && depth < 64; cls = field(cls, 0x40), ++depth) {
++        if (cls == promptImageClass || cls == promptHmqImageClass) kind |= KindImage;
++        if (cls == promptButtonGuideClass) kind |= KindButtonGuide;
++    }
++    if (NameIs(type, "Texture2D")) kind |= KindTexture2D;
++    promptScan.kinds.emplace(type, kind);
++    return kind;
++}
++
++bool tracked(const Object* widget) {
++    for (const auto& sw : swapped) {
++        if (sw.widget == widget) return true;
++    }
++    return false;
++}
++
++// A widget showing a controller icon: track it and give it the wanted icon at once.
++void trackPromptWidget(Object* img, bool useKbm, bool apply) {
++    const int slot = findSlotByPsTex(field(img, ImageResourceOffset));
++    if (slot < 0) return;
++    const bool fresh = !tracked(img);
++    SwappedWidget* sw = findOrTrackWidget(img, slot);
++    if (fresh && sw && apply) applyWidgetPrompt(*sw, useKbm);
++}
++
++void scanObject(Object* obj, bool& pending, bool missing, bool useKbm, bool apply) {
++    Object* type = obj->type;
++    if (!type) return;
++    if (pending) {
++        for (auto& lookup : promptLookups) {
++            if (*lookup.target || !NameIs(obj, lookup.name) || !NameIs(type, lookup.type)) continue;
++            if (*lookup.outer && !(obj->outer && NameIs(obj->outer, lookup.outer))) continue;
++            *lookup.target = obj;
++            promptScan.kinds.clear();
++        }
++        pending = lookupsPending();
++    }
++    if (!visualsAsset && NameIs(obj, "DA_InputKeyVisuals")) {
++        visualsAsset = obj;
++        visualsSerial = serialOf(obj);
++        return;
++    }
++    const std::uint8_t kind = classKind(type);
++    if (kind & KindTexture2D) {
++        if (!missing) return;
++        for (int s = 0; s < SlotCount; ++s) {
++            if (!slots[s].psTex && NameIs(obj, slots[s].assetName)) {
++                slots[s].psTex = obj;
++                slots[s].psSerial = serialOf(obj);
++                rootObject(obj);
++            }
++        }
++        return;
++    }
++    if (kind & KindButtonGuide) {
++        Object* img = field(obj, 0x388);
++        if (img && Readable(reinterpret_cast<std::uintptr_t>(img), ImageResourceOffset + sizeof(Object*))) {
++            Object* res = field(img, ImageResourceOffset);
++            if (res && findSlotByPsTex(res) < 0 && !isOurKbTex(res) && res->type) {
++                static std::vector<Object*> loggedUnknown;
++                if (std::find(loggedUnknown.begin(), loggedUnknown.end(), res) == loggedUnknown.end() && loggedUnknown.size() < 16) {
++                    loggedUnknown.push_back(res);
++                    std::fprintf(stderr, "[pc-prompts] unseen ButtonGuide tex=%s type=%s on %s\n",
++                                 NameStr(res).c_str(), NameStr(res->type).c_str(), NameStr(obj).c_str());
++                }
++            }
++        }
++        return;
++    }
++    if (kind & KindImage) trackPromptWidget(obj, useKbm, apply);
++}
++
++// One slice of the object pass. apply: new prompt widgets get their icon at once (once the mode is known).
++void tickScan(bool useKbm, bool apply) {
++    if (!Readable(ObjectArray, sizeof(Chunks))) return;
++    const auto* array = reinterpret_cast<const Chunks*>(ObjectArray);
++    if (!array->objects) return;
++    const std::int32_t count = array->count;
++    if (count <= 0) return;
++    LARGE_INTEGER start{}, now{};
++    QueryPerformanceCounter(&start);
++    if (promptScan.cursor == 0 && promptScan.ticks == 0) {
++        promptScan.passStart = start;
++        promptScan.kinds.clear();  // a class may have been unloaded and its memory reused since the last pass
++    }
++    bool pending = lookupsPending();
++    const bool missing = slotTextureMissing();
++    const LONGLONG budget = scanBudget();
++    std::int32_t i = std::min(promptScan.cursor, count);
++    while (i < count) {
++        const std::int32_t stop = std::min(count, i + 512);
++        for (; i < stop; ++i) {
++            const Item& item = array->objects[i / 65536][i % 65536];
++            if (item.object && (item.flags & 0x10200000) == 0) scanObject(item.object, pending, missing, useKbm, apply);
++        }
++        QueryPerformanceCounter(&now);
++        if (now.QuadPart - start.QuadPart >= budget) break;
++    }
++    QueryPerformanceCounter(&now);
++    const LONGLONG spent = now.QuadPart - start.QuadPart;
++    promptScan.busy += spent;
++    promptScan.longestTick = std::max(promptScan.longestTick, spent);
++    ++promptScan.ticks;
++    if (i < count) {
++        promptScan.cursor = i;
++        return;
++    }
++    ++promptScan.passes;
++    const ULONGLONG wall = GetTickCount64();
++    if (promptScan.passes <= 3 || wall >= promptScan.nextReport) {
++        promptScan.nextReport = wall + 300000;
++        std::fprintf(stderr, "[pc-prompts] object pass %llu: %d objects in %.0f ms over %d ticks, %.1f ms reading (longest tick %.2f ms), %zu prompt widgets tracked\n",
++                     static_cast<unsigned long long>(promptScan.passes), count, qpcMs(now.QuadPart - promptScan.passStart.QuadPart),
++                     promptScan.ticks, qpcMs(promptScan.busy), qpcMs(promptScan.longestTick), swapped.size());
++    }
++    promptScan.cursor = 0;
++    promptScan.ticks = 0;
++    promptScan.busy = 0;
++    promptScan.longestTick = 0;
++}
++
++// Prompt widgets of the pause menu and the PC settings menu, right when they are built (no wait for the object pass).
++void trackMenuPrompts(bool useKbm) {
++    if (!promptImageClass && !promptHmqImageClass) return;
++    for (Object* root : {pauseScreen, pcMenu}) {
++        if (!root || !isValidObj(root)) continue;
++        walkWidgets(root, 0, [&](Object* w, int) {
++            if ((promptImageClass && isA(w, promptImageClass)) || (promptHmqImageClass && isA(w, promptHmqImageClass))) {
++                trackPromptWidget(w, useKbm, false);
++            }
++            return true;
++        });
++    }
++}
++
++int refreshTrackedPrompts(bool useKbm) {
++    if (!ensurePrologues()) return 0;
++    if (pcMenu) collectPcMenuOverrides();
++
++    int updated = 0;
++    for (std::size_t idx = 0; idx < swapped.size();) {
++        if (!isValidObj(swapped[idx].widget, swapped[idx].serial)) {
++            swapped[idx] = std::move(swapped.back());
++            swapped.pop_back();
++            continue;
++        }
++        applyWidgetPrompt(swapped[idx], useKbm);
++        ++updated;
++        ++idx;
++    }
++
++    syncVisualCodes(useKbm);
++    return updated;
++}
++
++void tick() {
++    if (iconsDir.empty()) {
++        if (initAttempted) return;
++        initAttempted = true;
++        const char* dir = std::getenv("SAROS_PROMPT_ICONS_DIR");
++        if (!dir || !*dir) return;
++        iconsDir = dir;
++        if (!ensurePrologues()) {
++            std::fprintf(stderr, "[pc-prompts] disabled: unsupported game signatures\n");
++            iconsDir.clear();
++            return;
++        }
++        reloadBindingsIfChanged();
++        std::fprintf(stderr, "[pc-prompts] initialized dir=%s mode=%d kbm=%d\n",
++                     iconsDir.c_str(), requestedPromptMode.load(), lastInputKbm.load() ? 1 : 0);
++    }
++
++    const ULONGLONG now = GetTickCount64();
++    pollPadScriptForControllerInput();
++
++    const int mode = requestedPromptMode.load(std::memory_order_acquire);
++    const bool wantedKbm = (mode == 1) ? true : (mode == 2) ? false : lastInputKbm.load(std::memory_order_acquire);
++    // New widgets get the current icons at once only while the mode is settled; a changed mode refreshes all below.
++    tickScan(wantedKbm, effectiveInitialized && wantedKbm == effectiveUseKbm);
++
++    int foundCount = 0;
++    for (int s = 0; s < SlotCount; ++s) if (slots[s].psTex) ++foundCount;
++    if ((foundCount < SlotCount || visualCodes.empty()) && visualsAsset && now >= nextDiscoveryTick) {
++        nextDiscoveryTick = now + 1000;
++        resolveVisualCodes();
++        foundCount = 0;
++        for (int s = 0; s < SlotCount; ++s) if (slots[s].psTex) ++foundCount;
++    }
++    if (foundCount == 0) return;
++    const bool forced = promptForceRefresh;
++    promptForceRefresh = false;
++
++    bool bindingsChanged = false;
++    if (now >= nextIniCheckTick) {
++        nextIniCheckTick = now + 250;
++        bindingsChanged = reloadBindingsIfChanged();
++    }
++
++    const bool modeFlipped = !effectiveInitialized || (wantedKbm != effectiveUseKbm);
++    const bool periodic = now >= nextScanTick;
++
++    if (modeFlipped || bindingsChanged || forced || periodic) {
++        nextScanTick = now + 150;
++        effectiveInitialized = true;
++        effectiveUseKbm = wantedKbm;
++        if (forced) trackMenuPrompts(wantedKbm);
++        const int touched = refreshTrackedPrompts(wantedKbm);
++        if (modeFlipped || bindingsChanged) {
++            std::fprintf(stderr, "[pc-prompts] active=%s (mode=%d touched=%d)%s\n",
++                         wantedKbm ? "keyboard-mouse" : "controller", mode, touched,
++                         bindingsChanged ? " [bindings-reloaded]" : "");
++        }
++    }
++}
++
++} // namespace Prompts
++
++void clearPromptPcOverrides() {
++    Prompts::pcOverrides.clear();
++}
++
++} // namespace
++
++namespace {
++
++// Saros 01.000.000 ships all 12 full Wwise voice packs (ara, deu, enu, esm, fra, ita, jpn, plk,
++// por, ptb, rus, spa) and 21 UI languages inside pakchunk0-ps5.pak, but the disc master locks
++// AudioLanguages (0x94d46e0, initialized in 0x1f054fc) to English-only {0} and region-locks the
++// four TextLanguages tables (0x94d4680..0x94d46c8, initialized in 0x1f047f6). Pre-initializing
++// these static TArray<uint8> + __cxa_guard pairs before first use unlocks every bundled language
++// without modifying executable code or registering __cxa_atexit on static storage.
++struct GuestByteArray {
++    const std::uint8_t* data;
++    std::int32_t count;
++    std::int32_t capacity;
++};
++
++static constexpr std::uint8_t kBundledVoiceLanguages[] = {
++    0, 2, 3, 4, 5, 6, 7, 8, 14, 15, 17, 20,
++};
++static constexpr std::uint8_t kBundledTextLanguages[] = {
++    0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
++};
++
++bool MatchesGuestBytes(std::uintptr_t address, const std::uint8_t* expected, std::size_t length) {
++    std::array<std::uint8_t, 32> actual{};
++    if (length > actual.size()) return false;
++    SIZE_T got = 0;
++    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address),
++                             actual.data(), length, &got) &&
++           got == length && std::memcmp(actual.data(), expected, length) == 0;
++}
++
++bool WritableGuestRange(std::uintptr_t address, std::size_t length) {
++    MEMORY_BASIC_INFORMATION mbi{};
++    if (!VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return false;
++    if (mbi.State != MEM_COMMIT) return false;
++    const DWORD prot = mbi.Protect & 0xffu;
++    if (prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_WRITECOPY) return false;
++    const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
++    return address >= base && (address - base) + length <= mbi.RegionSize;
++}
++
++std::atomic<bool> languagesUnlocked{false};
++
++void TryUnlockBundledLanguages() {
++    if (languagesUnlocked.load(std::memory_order_acquire)) return;
++    if (const char* env = std::getenv("SAROS_UNLOCK_VOICES"); env && std::string_view(env) == "0") {
++        languagesUnlocked.store(true, std::memory_order_release);
++        return;
++    }
++    static constexpr std::uint8_t kAudioInitSig[16] = {
++        0x8a, 0x05, 0xee, 0xf1, 0x5c, 0x07, 0x84, 0xc0, 0x74, 0x08, 0x48, 0x8d, 0x05, 0xd3, 0xf1, 0x5c};
++    static constexpr std::uint8_t kTextInitSig[16] = {
++        0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x8a, 0x05, 0x8e, 0xfe, 0x5c, 0x07, 0x84, 0xc0, 0x74, 0x51};
++    constexpr std::uintptr_t kAudioInitAddr = 0x1f054fc;
++    constexpr std::uintptr_t kTextInitAddr = 0x1f047f6;
++    constexpr std::uintptr_t kTablesBase = 0x94d4680;
++    constexpr std::size_t kTablesSpan = 0x78;
++    if (!MatchesGuestBytes(kAudioInitAddr, kAudioInitSig, sizeof(kAudioInitSig)) ||
++        !MatchesGuestBytes(kTextInitAddr, kTextInitSig, sizeof(kTextInitSig)) ||
++        !WritableGuestRange(kTablesBase, kTablesSpan)) {
++        return;
++    }
++    if (languagesUnlocked.exchange(true, std::memory_order_acq_rel)) return;
++
++    auto initArray = [](std::uintptr_t arrayAddr, std::uintptr_t guardAddr,
++                        const std::uint8_t* items, std::int32_t count) -> bool {
++        auto* guard = reinterpret_cast<std::uint8_t*>(guardAddr);
++        if (__atomic_load_n(guard, __ATOMIC_ACQUIRE) != 0) return false;
++        const GuestByteArray value{items, count, count};
++        std::memcpy(reinterpret_cast<void*>(arrayAddr), &value, sizeof(value));
++        __atomic_store_n(guard, static_cast<std::uint8_t>(1), __ATOMIC_RELEASE);
++        return true;
++    };
++
++    const bool audioOk = initArray(0x94d46e0, 0x94d46f0, kBundledVoiceLanguages,
++                                   static_cast<std::int32_t>(std::size(kBundledVoiceLanguages)));
++    int textOk = 0;
++    for (std::uintptr_t base : {std::uintptr_t{0x94d4680}, std::uintptr_t{0x94d4698},
++                                std::uintptr_t{0x94d46b0}, std::uintptr_t{0x94d46c8}}) {
++        if (initArray(base, base + 0x10, kBundledTextLanguages,
++                      static_cast<std::int32_t>(std::size(kBundledTextLanguages)))) {
++            ++textOk;
++        }
++    }
++    if (audioOk || textOk > 0) {
++        std::fprintf(stderr, "[pc-languages] unlocked voice_tables=%d (12 voices) text_tables=%d/4 (21 languages)\n",
++                     audioOk ? 1 : 0, textOk);
++    }
++}
++
++__attribute__((constructor)) void EarlyUnlockBundledLanguages() {
++    TryUnlockBundledLanguages();
++}
++
++} // namespace
++
++namespace GameUi {
++void NotifyInputSource(bool keyboardMouse) {
++    lastInputKbm.store(keyboardMouse, std::memory_order_release);
++}
++void TickPrompts() {
++    Prompts::tick();
++}
++void UnlockBundledLanguages() {
++    TryUnlockBundledLanguages();
++}
++}
+diff --git a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+index 3111e63..79a3c90 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+@@ -1,5 +1,6 @@
+ /* RC02 host distribution, modified 2026-11-22 by the release packager: native display, menu and player-local scale verification. */ #include "prx/libScePad/include/KeyboardMouse.hpp"
+ 
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -266,6 +267,7 @@ void Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+ }
+ 
+ void Pad::KeyboardMouse::Release() {
++    GameUi::ClearMouseDelta();
+     std::fill(pressed.begin(), pressed.end(), false);
+     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
+     stickAxes = {};
+@@ -323,7 +325,11 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
+             gyroCountsX += event.motion.xrel;
+             gyroCountsY += event.motion.yrel;
+         }
+-        if (mouseMode) mouse.Move(event.motion.xrel, event.motion.yrel);
++        if (mouseMode) {
++            const auto sensitivity = configuration.settings.mouseSensitivity;
++            if (!GameUi::MouseDelta(event.motion.xrel * sensitivity, event.motion.yrel * sensitivity * configuration.settings.mouseVerticalScale))
++                mouse.Move(event.motion.xrel, event.motion.yrel);
++        }
+         return requests;
+     }
+     if (event.type == SDL_MOUSEWHEEL) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp b/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
+index 4e876ba..28c6049 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/MouseInput.cpp
+@@ -1,3 +1,4 @@
++#include "SarosMenuCursor.hpp"
+ #include "prx/libSceVideoOut/include/MouseInput.hpp"
+ #include "prx/libSceMouse/include/MouseState.hpp"
+ #include "prx/libSceIme/include/ModalDialog.hpp"
+@@ -98,7 +99,7 @@ void MouseInput::SetPadOwnsMouse(bool owns) {
+ }
+ 
+ bool MouseInput::CaptureWanted(bool allowed) const {
+-    return allowed && focused && MouseIsOpen_nid_no_patch();
++    return allowed && focused && !SarosMenuCursor::PointerMode() && MouseIsOpen_nid_no_patch();
+ }
+ 
+ void MouseInput::UpdateCapture(bool allowed) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/Output.cpp b/src/core/libs/prx/libSceVideoOut/src/Output.cpp
+index 7350984..5a1d849 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/Output.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/Output.cpp
+@@ -15,6 +15,7 @@
+ #include <system_error>
+ 
+ #include "SceTypes.hpp"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include "prx/libSceVideoOut/include/Output.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+@@ -127,6 +128,7 @@ static void validateOpenParam(const void* param) {
+ extern "C" {
+ 
+ int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* param) try {
++    GameUi::UnlockBundledLanguages();
+     if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) return VIDEO_OUT_ERROR_INVALID_VALUE;
+     validateOpenParam(param);
+     if (userId != 255 && userId != 0) {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index 63901ae..9ef543a 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "SDL.h"
+ #include "SarosMenuCursor.hpp"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
+ #include "prx/libSceVideoOut/include/PadInput.hpp"
+ #include "prx/libSceVideoOut/include/DualSenseStatus.hpp"
+ #include "prx/libScePad/include/PadTriggerEffect.hpp"
+@@ -92,6 +93,38 @@ bool capturePadMouseOnFocus() {
+     return !ignoreWindowInput() && setting != nullptr && std::string_view(setting) == "1";
+ }
+ 
++void notifyControllerInput(const SDL_Event& event) {
++    if (event.type == SDL_CONTROLLERBUTTONDOWN) {
++        GameUi::NotifyInputSource(false);
++    } else if (event.type == SDL_CONTROLLERAXISMOTION) {
++        const auto axis = event.caxis.axis;
++        if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
++            if (event.caxis.value > 6000) GameUi::NotifyInputSource(false);
++        } else if (std::abs(static_cast<int>(event.caxis.value)) > 10000) {
++            GameUi::NotifyInputSource(false);
++        }
++    }
++}
++
++void notifyKeyboardMouseInput(const SDL_Event& event) {
++    if (event.type == SDL_KEYDOWN) {
++        if (!event.key.repeat) GameUi::NotifyInputSource(true);
++    } else if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEWHEEL) {
++        GameUi::NotifyInputSource(true);
++    } else if (event.type == SDL_MOUSEMOTION) {
++        static int motionAccum = 0;
++        static Uint32 lastMotionTick = 0;
++        const Uint32 now = event.motion.timestamp;
++        if (now - lastMotionTick > 300) motionAccum = 0;
++        lastMotionTick = now;
++        motionAccum += std::abs(event.motion.xrel) + std::abs(event.motion.yrel);
++        if (motionAccum >= 24) {
++            motionAccum = 0;
++            GameUi::NotifyInputSource(true);
++        }
++    }
++}
++
+ }
+ 
+ PadInput::PadInput() : PadInput(Pad::LoadInputMapping(appTitleId())) {
+@@ -539,6 +572,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+     }
+     if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP ||
+         event.type == SDL_CONTROLLERAXISMOTION || event.type == SDL_CONTROLLERDEVICEREMAPPED) {
++        notifyControllerInput(event);
+         SDL_JoystickID which = -1;
+         if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP) which = event.cbutton.which;
+         else if (event.type == SDL_CONTROLLERAXISMOTION) which = event.caxis.which;
+@@ -566,6 +600,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+     if (!input || ignoreWindowInput()) return;
+     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
+     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
++    notifyKeyboardMouseInput(event);
+     if (SarosMenuCursor::HandleEvent(event, window.Handle())) return;
+     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
+     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
+@@ -613,6 +648,8 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
+ 
+ void PadInput::Update(const DisplayWindow& window) {
+     applyMappingSnapshot();
++    auto probe = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
++    GameUi::Pad(ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix() ? 0 : probe.buttons);
+     if (!hostFocusSynced && window.Handle() != nullptr) {
+         hostFocusSynced = true;
+         HostVolume volume;
+@@ -649,7 +686,9 @@ void PadInput::Update(const DisplayWindow& window) {
+     const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
+     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
+     const bool captureChanged = std::exchange(padCaptured, captured) != captured;
+-    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged) {
++    const bool menuInput = GameUi::InSettings() || GameUi::MenuButtons();
++    const bool menuChanged = std::exchange(nativeMenuInput, menuInput) != menuInput;
++    if (menuInput || menuChanged || slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged) {
+         publish(window.FrameNumber(), 0);
+     }
+     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
+@@ -690,7 +729,14 @@ void PadInput::publish(std::uint64_t frame, int slot) {
+     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+     if (slot == 0) {
+         const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
+-        const auto state = handOff(0, composed);
++        auto state = handOff(0, composed);
++        if (!state.intercepted && GameUi::InSettings()) {
++            state.buttons = 0;
++            state.sticks.fill(128);
++            state.analogButtonsL2 = state.analogButtonsR2 = 0;
++        } else if (!state.intercepted) {
++            state.buttons |= GameUi::MenuButtons();
++        }
+         PadPublishInput_nid_postfix(state);
+         if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
+     } else {
+diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
+index bf9c8e5..8a383d9 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/SarosMenuCursor.hpp
+@@ -1,6 +1,9 @@
+ /* RC02 host distribution, modified 2026-11-22 by the release packager: native display, menu and player-local scale verification. */ #pragma once
+ 
+ #include "SDL.h"
++#include "prx/libSceVideoOut/include/GameUi.hpp"
++#include "prx/libSceVideoOut/include/FlipPacing.hpp"
++#include "prx/libSceVideoOut/include/Telemetry.hpp"
+ 
+ #ifdef _WIN32
+ #include "prx/libc/include/General.hpp"
+@@ -79,7 +82,12 @@ struct State {
+     unsigned held = 0;
+     int cursorX = 0;
+     int cursorY = 0;
++    int promptLastX = -1;
++    int promptLastY = -1;
++    int promptMoveAccum = 0;
++    ULONGLONG promptMoveUntil = 0;
+     bool trace = false;
++    bool usePointer = false;
+ };
+ 
+ inline State& state() {
+@@ -94,6 +102,7 @@ T guest(std::uintptr_t address) {
+ 
+ inline void release(void* slate) {
+     auto& s = state();
++    GameUi::PausePointer(0, 0, GameUi::PointerAction::Cancel);
+     for (int button = 0; button != 3; ++button) {
+         if ((s.held & (1u << button)) == 0) continue;
+         guest<UpFunction>(OnMouseUp)(slate, button, -1.0, -1.0);
+@@ -114,9 +123,11 @@ inline bool viewportWantsPointer() {
+         if (viewport == nullptr || *reinterpret_cast<const void* const*>(viewport) != guest<const void*>(GameViewportTable)) continue;
+         const auto capture = static_cast<CaptureMode>(viewport[MouseCaptureModeOffset]);
+         const auto* world = *reinterpret_cast<const void* const*>(context + WorldOffset);
+-        return viewport[IgnoreViewportInputOffset] != 0 ||
++        const bool pointer = viewport[IgnoreViewportInputOffset] != 0 ||
+                capture == CaptureMode::NoCapture || capture == CaptureMode::CaptureDuringMouseDown ||
+                (world != nullptr && guest<IsPausedFunction>(IsWorldPaused)(world));
++        GameUi::UpdateCamera(const_cast<void*>(world), !pointer);
++        return pointer;
+     }
+     return true;
+ }
+@@ -131,11 +142,33 @@ inline void updatePointerMode() {
+     std::fprintf(stderr, "[saros-mouse] %s\n", pointer ? "menu pointer" : "mouse look");
+ }
+ 
++// The game polls input once at the start of each frame: the time between two polls is the step the frame that
++// starts here advances the world by. The flip pacer shows that frame one such step after the previous one.
++inline void noteGameStep(float deltaSeconds) {
++    static LARGE_INTEGER frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
++    static std::int64_t previous = 0;
++    LARGE_INTEGER counter;
++    QueryPerformanceCounter(&counter);
++    const auto now = static_cast<std::int64_t>(counter.QuadPart);
++    const std::int64_t ticks = previous != 0 ? now - previous : 0;
++    previous = now;
++    const std::int64_t step = ticks > 0 && ticks < frequency.QuadPart ? ticks * 1'000'000'000 / frequency.QuadPart : 0;
++    VideoOutPacing::Steps().Push(step);
++    if (auto* telemetry = VideoOutTelemetry::Instance()) {
++        const bool usable = deltaSeconds > 0.0f && deltaSeconds < 1.0f;
++        telemetry->EmitTick(step, usable ? static_cast<std::int64_t>(static_cast<double>(deltaSeconds) * 1e9) : 0);
++    }
++}
++
+ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
++    noteGameStep(deltaSeconds);
+     guest<PollFunction>(PollInput)(platform, deltaSeconds);
+     auto& s = state();
+     if (!s.installed.load(std::memory_order_acquire)) return;
++    GameUi::TickPrompts();
++    if (!s.usePointer) { viewportWantsPointer(); return; }
+     updatePointerMode();
++    GameUi::TickMenu();
+     std::array<MouseEvent, 64> events;
+     std::size_t count = 0;
+     {
+@@ -167,6 +200,13 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+             release(slate);
+             continue;
+         }
++        const auto extent = s.extent.load(std::memory_order_relaxed);
++        const auto width = static_cast<unsigned>(extent >> 32), height = static_cast<unsigned>(extent);
++        if (width && height && event.button == 0 && event.type != EventType::Wheel) {
++            const auto action = event.type == EventType::Move ? GameUi::PointerAction::Move :
++                                event.type == EventType::Down ? GameUi::PointerAction::Down : GameUi::PointerAction::Up;
++            if (GameUi::PausePointer(static_cast<double>(event.x) / width, static_cast<double>(event.y) / height, action)) continue;
++        }
+         if (s.cursorX != event.x || s.cursorY != event.y || event.type == EventType::Move) {
+             s.cursorX = event.x;
+             s.cursorY = event.y;
+@@ -194,7 +234,7 @@ inline void APS5_VABI poll(void* platform, float deltaSeconds) {
+ 
+ inline bool APS5_VABI attached(const void* platform) {
+     auto& s = state();
+-    return (s.installed.load(std::memory_order_acquire) && s.pointerMode.load(std::memory_order_acquire)) ||
++    return (s.installed.load(std::memory_order_acquire) && s.usePointer && s.pointerMode.load(std::memory_order_acquire)) ||
+            guest<AttachedFunction>(MouseAttached)(platform);
+ }
+ 
+@@ -213,8 +253,12 @@ Hook hook(std::uintptr_t table, unsigned index, std::uintptr_t original, Functio
+ inline bool Initialize() {
+     static const bool installed = [] {
+         const char* option = std::getenv("SAROS_MENU_CURSOR");
+-        if (option == nullptr || std::string_view(option) != "1" || std::getenv("APS5_NO_PAD_INPUT") != nullptr) return false;
++        const bool pointer = option && std::string_view(option) == "1";
++        const char* promptDir = std::getenv("SAROS_PROMPT_ICONS_DIR");
++        const bool prompts = promptDir && *promptDir;
++        if ((!pointer && !prompts && !std::getenv("SAROS_CAMERA_FOV") && !std::getenv("SAROS_DISABLE_CAMERA_SHAKE")) || std::getenv("APS5_NO_PAD_INPUT")) return false;
+         auto& s = state();
++        s.usePointer = pointer;
+         s.base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+         if (s.base == 0) return false;
+         std::array hooks{
+@@ -255,7 +299,7 @@ inline bool Initialize() {
+ }
+ 
+ inline bool Active() {
+-    return state().installed.load(std::memory_order_acquire);
++    return state().installed.load(std::memory_order_acquire) && state().usePointer;
+ }
+ 
+ inline bool PointerMode() {
+@@ -266,53 +310,61 @@ inline void SetExtent(std::uint32_t width, std::uint32_t height) {
+     if (Active()) state().extent.store((std::uint64_t{width} << 32) | height, std::memory_order_relaxed);
+ }
+ 
+-inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+-    if (!PointerMode() || window == nullptr) return false;
++// Windows delivers client coordinates on the window thread. Queue them for Slate's game-thread poll.
++inline bool HandleWindowMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
++    if (GameUi::MenuMessage(message, wp, lp)) return true;
++    if (!PointerMode()) return false;
+     auto& s = state();
+     MouseEvent input{};
+-    int x = 0;
+-    int y = 0;
+-    const auto windowId = SDL_GetWindowID(window);
+-    switch (event.type) {
+-        case SDL_WINDOWEVENT:
+-            if (event.window.windowID != windowId || event.window.event != SDL_WINDOWEVENT_FOCUS_LOST) return false;
+-            input.type = EventType::Release;
+-            break;
+-        case SDL_MOUSEMOTION:
+-            if (event.motion.windowID != windowId) return false;
++    POINT point{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
++    switch (message) {
++        case WM_SETCURSOR:
++            if (LOWORD(lp) != HTCLIENT) return false;
++            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
++            return true;
++        case WM_MOUSEMOVE: {
++            const ULONGLONG now = GetTickCount64();
++            if (now > s.promptMoveUntil || s.promptLastX < 0) s.promptMoveAccum = 0;
++            if (s.promptLastX >= 0) {
++                s.promptMoveAccum += std::abs(point.x - s.promptLastX) + std::abs(point.y - s.promptLastY);
++            }
++            s.promptLastX = point.x;
++            s.promptLastY = point.y;
++            s.promptMoveUntil = now + 300;
++            if (s.promptMoveAccum >= 20) {
++                s.promptMoveAccum = 0;
++                GameUi::NotifyInputSource(true);
++            }
+             input.type = EventType::Move;
+-            x = event.motion.x;
+-            y = event.motion.y;
+             break;
+-        case SDL_MOUSEBUTTONDOWN:
+-        case SDL_MOUSEBUTTONUP:
+-            if (event.button.windowID != windowId) return false;
+-            input.type = event.type == SDL_MOUSEBUTTONDOWN ? EventType::Down : EventType::Up;
+-            switch (event.button.button) {
+-                case SDL_BUTTON_LEFT: input.button = 0; break;
+-                case SDL_BUTTON_MIDDLE: input.button = 1; break;
+-                case SDL_BUTTON_RIGHT: input.button = 2; break;
+-                default: return true;
+-            }
+-            x = event.button.x;
+-            y = event.button.y;
++        }
++        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
++        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
++        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
++            input.type = message == WM_LBUTTONUP || message == WM_MBUTTONUP || message == WM_RBUTTONUP ?
++                         EventType::Up : EventType::Down;
++            if (input.type == EventType::Down) GameUi::NotifyInputSource(true);
++            input.button = message >= WM_MBUTTONDOWN ? 1 : message >= WM_RBUTTONDOWN ? 2 : 0;
+             break;
+-        case SDL_MOUSEWHEEL:
+-            if (event.wheel.windowID != windowId) return false;
++        case WM_MOUSEWHEEL:
++            if (!ScreenToClient(hwnd, &point)) return false;
++            GameUi::NotifyInputSource(true);
+             input.type = EventType::Wheel;
+-            input.wheel = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.preciseY : event.wheel.preciseY;
+-            SDL_GetMouseState(&x, &y);
++            input.wheel = static_cast<short>(HIWORD(wp)) / float(WHEEL_DELTA);
++            break;
++        case WM_KILLFOCUS: case WM_CANCELMODE:
++            input.type = EventType::Release;
+             break;
+         default: return false;
+     }
++    int x = point.x, y = point.y;
+     if (input.type != EventType::Release) {
+-        if (SDL_GetRelativeMouseMode() || SDL_GetKeyboardFocus() != window) return true;
+         const auto extent = s.extent.load(std::memory_order_relaxed);
+         const auto width = static_cast<unsigned>(extent >> 32);
+         const auto height = static_cast<unsigned>(extent);
+-        int windowWidth = 0;
+-        int windowHeight = 0;
+-        SDL_GetWindowSize(window, &windowWidth, &windowHeight);
++        RECT client{};
++        if (!GetClientRect(hwnd, &client)) return false;
++        const int windowWidth = client.right - client.left, windowHeight = client.bottom - client.top;
+         if (width == 0 || height == 0 || windowWidth <= 0 || windowHeight <= 0) return true;
+         const auto scale = std::min(double(windowWidth) / width, double(windowHeight) / height);
+         const auto presentedWidth = static_cast<int>(width * scale);
+@@ -338,7 +390,12 @@ inline bool HandleEvent(const SDL_Event& event, SDL_Window* window) {
+         s.pending = 1;
+         s.events[0] = {EventType::Release, 0, 0};
+     }
+-    return event.type != SDL_WINDOWEVENT;
++    return message != WM_KILLFOCUS && message != WM_CANCELMODE;
++}
++
++inline bool HandleEvent(const SDL_Event& event, SDL_Window*) {
++    return PointerMode() && (event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN ||
++                             event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL);
+ }
+ 
+ } // namespace SarosMenuCursor
+diff --git a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp b/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
+index cdce8de..43747e3 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/SarosNativeScale.hpp
+@@ -168,7 +168,7 @@ inline void update(std::uint64_t frame) {
+         !maximum.load(guestBase + 0x165ebde + 0x7999d6a, 60.0f) || maximum.address == minimum.address) return;
+     if (minimum.value[0] == 100 && minimum.value[1] == 100 && maximum.value[0] == 100 && maximum.value[1] == 100) return;
+     if (maximum.set() && minimum.set())
+-        std::fprintf(stderr, "[saros-native-scale] frame=%llu min=100 max=100 output=2560x1440\n",
++        std::fprintf(stderr, "[saros-native-scale] frame=%llu min=100 max=100\n",
+                      static_cast<unsigned long long>(frame));
+ }
+ }
+diff --git a/src/core/libs/prx/libSceVideoOut/src/Telemetry.cpp b/src/core/libs/prx/libSceVideoOut/src/Telemetry.cpp
+index f5329c8..6792995 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/Telemetry.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/Telemetry.cpp
+@@ -200,20 +200,36 @@ void Writer::EmitPresent(std::uint64_t frame, double fps) {
+     emit(head(steadyNanos(), "present") + text, false);
+ }
+ 
+-void Writer::EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs) {
++void Writer::EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs,
++                               int pacing, std::int64_t readyNanos, std::int64_t shownNanos) {
+     if (!flipTiming) return;
+     auto selected = flipGeneration.load(std::memory_order_relaxed);
+     if (selected == 0 && flipGeneration.compare_exchange_strong(selected, generation, std::memory_order_relaxed)) {
+         selected = generation;
+     }
+     if (selected != generation || sequence < flipTiming->first || sequence - flipTiming->first >= flipTiming->count) return;
+-    char text[128];
+-    std::snprintf(text, sizeof(text), ",\"n\":%llu,\"generation\":%llu,\"process_us\":%llu}\n",
+-        static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(generation),
+-        static_cast<unsigned long long>(processTimeUs));
++    char text[256];
++    if (pacing < 0) {
++        std::snprintf(text, sizeof(text), ",\"n\":%llu,\"generation\":%llu,\"process_us\":%llu}\n",
++            static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(generation),
++            static_cast<unsigned long long>(processTimeUs));
++    } else {
++        std::snprintf(text, sizeof(text), ",\"n\":%llu,\"generation\":%llu,\"process_us\":%llu,\"pacing\":%d,\"ready_ns\":%lld,\"shown_ns\":%lld}\n",
++            static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(generation),
++            static_cast<unsigned long long>(processTimeUs), pacing, static_cast<long long>(readyNanos),
++            static_cast<long long>(shownNanos));
++    }
+     emit(head(steadyNanos(), "flip_complete") + text, false);
+ }
+ 
++void Writer::EmitTick(std::int64_t stepNanos, std::int64_t pollStepNanos) {
++    if (!flipTiming) return;
++    char text[96];
++    std::snprintf(text, sizeof(text), ",\"step_ns\":%lld,\"poll_ns\":%lld}\n", static_cast<long long>(stepNanos),
++        static_cast<long long>(pollStepNanos));
++    emit(head(steadyNanos(), "tick") + text, false);
++}
++
+ std::uint64_t Writer::Dropped() const {
+     return queue.Dropped();
+ }
+diff --git a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
+index f7ff3ae..89daf74 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
++++ b/src/core/libs/prx/libSceVideoOut/src/VerifiedGuestSignatures.hpp
+@@ -11,6 +11,9 @@ using Signature = std::array<unsigned char, 7>;
+ inline constexpr std::uint32_t signatureFileOffsets[] = {0x20beee6, 0x20bef07, 0x1f0fad0, 0x1f08ac0, 0x222bef9, 0x222bf00, 0x1eeaedd, 0x1ee7baf, 0x1eeaef4, 0x1ee7bb6};
+ inline constexpr std::array<unsigned char, 32> verifiedGuestSha256 = {0x6b, 0xd1, 0xce, 0x70, 0xde, 0xa7, 0x6, 0xe6, 0x6, 0xaa, 0x49, 0x13, 0x31, 0x66, 0xcd, 0x52, 0x3e, 0x63, 0x17, 0xd5, 0x59, 0xe7, 0x1d, 0xbf, 0xa3, 0xd9, 0xe0, 0x11, 0x73, 0x3, 0xf0, 0xb4};
+ 
++// November 30, 2026. The corrected 1440p executable uses the same ten signature offsets.
++inline constexpr std::array<unsigned char, 32> framedGuestSha256 = {0x6a, 0x87, 0xf5, 0xe2, 0x3, 0x1b, 0x16, 0x68, 0x32, 0x17, 0xcf, 0x7e, 0xb8, 0xd1, 0xfc, 0x3a, 0x65, 0x93, 0x85, 0xf8, 0x84, 0xde, 0x9, 0x63, 0x73, 0xf2, 0x9b, 0x2, 0xa3, 0x93, 0xcf, 0xfa};
++
+ struct ExecutableSignatures {
+     std::array<Signature, std::size(signatureFileOffsets)> words{};
+     bool valid{};
+@@ -23,24 +26,44 @@ inline ExecutableSignatures readSignatures(const wchar_t* path) {
+     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+     if (file == INVALID_HANDLE_VALUE) return result;
+-    constexpr DWORD verifiedLength = 201392128;
++    constexpr DWORD originalLength = 201392128;
++    constexpr DWORD framedLength = 201440256;
+     LARGE_INTEGER size{};
+     HANDLE mapping = nullptr;
+-    if (GetFileSizeEx(file, &size) && size.QuadPart == verifiedLength)
++    if (GetFileSizeEx(file, &size) && (size.QuadPart == originalLength || size.QuadPart == framedLength))
+         mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+     CloseHandle(file);
+     if (!mapping) return result;
+     const auto* image = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+     if (image) {
++        constexpr DWORD canonicalWidth = 2560, canonicalHeight = 1440;
++        // The launcher may also patch one instruction of the GPU-message readback (pc_display.py
++        // GPUMSG_CLAMP_*: cmovl r13d,edx -> cmovb r13d,edx at file offset 0xA68AB8, the 0xa68aab crash
++        // containment). Hash those 4 bytes as the original instruction when they hold either form, so
++        // the patched executable verifies like the unpatched one; any other content still fails.
++        constexpr DWORD gpumsgClampOffset = 0xA68AB8;
++        static constexpr BYTE gpumsgClampOld[4] = {0x44, 0x0f, 0x4c, 0xea};
++        static constexpr BYTE gpumsgClampNew[4] = {0x44, 0x0f, 0x42, 0xea};
++        static_assert(gpumsgClampOffset + 4 <= signatureFileOffsets[0] + 3);
++        const BYTE* clamp = image + gpumsgClampOffset;
++        const BYTE* clampHashed =
++            std::memcmp(clamp, gpumsgClampNew, 4) == 0 ? gpumsgClampOld : clamp;
+         HCRYPTPROV provider{};
+         HCRYPTHASH hash{};
+         std::array<unsigned char, 32> digest{};
+         DWORD length = static_cast<DWORD>(digest.size());
+         if (CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+             CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
+-            CryptHashData(hash, image, verifiedLength, 0) &&
++            CryptHashData(hash, image, gpumsgClampOffset, 0) &&
++            CryptHashData(hash, clampHashed, 4, 0) &&
++            // The private conversion may replace just these two display dimensions.
++            CryptHashData(hash, image + gpumsgClampOffset + 4, signatureFileOffsets[0] + 3 - gpumsgClampOffset - 4, 0) &&
++            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalWidth), 4, 0) &&
++            CryptHashData(hash, image + signatureFileOffsets[0] + 7, signatureFileOffsets[1] - signatureFileOffsets[0] - 4, 0) &&
++            CryptHashData(hash, reinterpret_cast<const BYTE*>(&canonicalHeight), 4, 0) &&
++            CryptHashData(hash, image + signatureFileOffsets[1] + 7, static_cast<DWORD>(size.QuadPart) - signatureFileOffsets[1] - 7, 0) &&
+             CryptGetHashParam(hash, HP_HASHVAL, digest.data(), &length, 0) &&
+-            length == digest.size() && digest == verifiedGuestSha256) {
++            length == digest.size() && (digest == verifiedGuestSha256 || digest == framedGuestSha256)) {
+             for (std::size_t i = 0; i < result.words.size(); ++i)
+                 std::memcpy(result.words[i].data(), image + signatureFileOffsets[i], result.words[i].size());
+             result.valid = true;
+diff --git a/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index 3d3c62a..10b6b1b 100644
+--- a/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/src/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -30,6 +30,7 @@
+ #include "prx/libkernel/Time/include/SleepWake.hpp"
+ #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+ #include "prx/libSceVideoOut/include/VblankSchedule.hpp"
++#include "prx/libSceVideoOut/include/FlipPacing.hpp"
+ #include "prx/libSceVideoOut/include/Telemetry.hpp"
+ #if APS5_ENABLE_TIMING_LOG
+ #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
+@@ -79,6 +80,50 @@ bool paceFlip(FlipRequest& req) {
+     return pacer->Pace(clock, sleep, FRAME_LIMIT_SLICE_NANOS);
+ }
+ 
++struct FlipPacing {
++    int mode = -1;
++    std::int64_t ready = 0;
++    std::int64_t shown = 0;
++};
++
++// Flip thread only. Holds a finished frame until its moment (see FlipPacing.hpp); at most a few milliseconds.
++FlipPacing smoothFlip(const FlipRequest& req) {
++    static VideoOutPacing::FlipPacer pacer;
++    static int previousMode = -1;
++    static std::int64_t firstFlip = 0;
++    static const LARGE_INTEGER frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
++    const auto clock = [] { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
++    const std::int64_t now = clock();
++    // The step leaves the queue in every mode, so that frames and steps stay paired.
++    const std::int64_t step = VideoOutPacing::Steps().Pop();
++    int mode = VideoOutPacing::ConfiguredMode();
++    if (const auto cycle = VideoOutPacing::ConfiguredCycleNanos(); cycle != 0 && mode != 0) {
++        if (firstFlip == 0) firstFlip = now;
++        if (((now - firstFlip) / cycle) % 2 == 0) mode = 0;
++    }
++    auto& hold = VideoOutPacing::Hold();
++    if (previousMode < 0) {
++        char cell[64];
++        std::snprintf(cell, sizeof(cell), "%lu:%llx", static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&hold)));
++        SetEnvironmentVariableA("SAROS_FLIP_HOLD_CELL", cell);
++        std::fprintf(stderr, "[videoout] flip pacing %d (SAROS_FLIP_PACING: 0 off, 1 measured period, 2 game step)%s\n", VideoOutPacing::ConfiguredMode(), VideoOutPacing::ConfiguredCycleNanos() ? ", switched off and on for a test" : "");
++    }
++    if (mode != previousMode || mode == 0 || req.index < 0 || req.unregistered) pacer.Reset();
++    previousMode = mode;
++    if (mode == 0 || req.index < 0 || req.unregistered) return {mode, now, now};
++    const auto decision = pacer.Schedule(now, mode == 2 ? step : 0);
++    if (decision.present <= now) return {mode, now, now};
++    LARGE_INTEGER counter;
++    QueryPerformanceCounter(&counter);
++    if (hold.rendererHolds.load(std::memory_order_acquire) != 0) {
++        // The renderer waits: it has the frame's last GPU work under way meanwhile.
++        hold.deadline.store(counter.QuadPart + (decision.present - now) * frequency.QuadPart / 1'000'000'000, std::memory_order_release);
++        return {mode, now, decision.present};
++    }
++    PreciseSleepFromCounter(counter, static_cast<unsigned long long>((decision.present - now) / 100));
++    return {mode, now, clock()};
++}
++
+ std::uint32_t resolutionIndex(std::uint32_t width, std::uint32_t height) {
+     return (width >= 3840 || height >= 2160) ? VIDEO_OUT_RESOLUTION_2160P : VIDEO_OUT_RESOLUTION_1080P;
+ }
+@@ -689,6 +734,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+         req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+     }
+     require(req.width != 0 && req.height != 0 && req.width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) && req.height <= static_cast<uint32_t>(std::numeric_limits<int>::max()), "invalid window dimensions");
++    FlipPacing pacing;
+     if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY) {
+         std::lock_guard lock(req.cfg->mutex);
+         req.cfg->CheckAlive();
+@@ -710,6 +756,8 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+         const auto extensions = windowExtensions(window.Handle());
+         const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing};
+         timing.Mark("window_prepare");
++        pacing = smoothFlip(req);
++        timing.Mark("flip_pacing");
+         const auto gpuReady = [](void* context) {
+             auto& request = *static_cast<FlipRequest*>(context);
+             std::lock_guard lock(request.cfg->mutex);
+@@ -721,11 +769,18 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+         };
+         const auto plane = overlayPlane();
+         if (req.index >= 0 && !req.unregistered) {
++            static std::uint64_t previousExtent = 0;
++            const auto extent = (static_cast<std::uint64_t>(req.width) << 32) | req.height;
++            if (extent != previousExtent) {
++                std::fprintf(stderr, "[pc-display] game buffer %ux%u\n", req.width, req.height);
++                previousExtent = extent;
++            }
+             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
+             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
+         } else {
+             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);
+         }
++        VideoOutPacing::Hold().deadline.store(0, std::memory_order_release);
+         timing.Mark("present");
+         OnMainThread([&] { window.UpdateTitle(); });
+         timing.Mark("window_title");
+@@ -769,7 +824,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+     lock.unlock();
+     if (mainOutput) {
+         if (auto* telemetry = VideoOutTelemetry::Instance()) {
+-            telemetry->EmitCompletedFlip(req.generation, sequence, processTimeUs);
++            telemetry->EmitCompletedFlip(req.generation, sequence, processTimeUs, pacing.mode, pacing.ready, pacing.shown);
+         }
+     }
+ }
