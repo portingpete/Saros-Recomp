@@ -1,0 +1,3489 @@
+diff --git a/core/libs/prx/libSceAvPlayer/src/Player.cpp b/core/libs/prx/libSceAvPlayer/src/Player.cpp
+index 9c8b21d..712bb1f 100644
+--- a/core/libs/prx/libSceAvPlayer/src/Player.cpp
++++ b/core/libs/prx/libSceAvPlayer/src/Player.cpp
+@@ -1,4 +1,4 @@
+-/* RC02 host distribution, modified 2026-11-22 by the release packager: host media playback integration. */ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
++// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
+diff --git a/core/libs/prx/libSceAvPlayer/src/Source.cpp b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+index 7e09d82..dbce7b4 100644
+--- a/core/libs/prx/libSceAvPlayer/src/Source.cpp
++++ b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+@@ -1,4 +1,4 @@
+-/* RC02 host distribution, modified 2026-11-22 by the release packager: host media playback integration. */ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
++// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "prx/libSceAvPlayer/include/AvPlayer.hpp"
+@@ -8,6 +8,14 @@
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libc/include/FilesystemError.hpp"
+ 
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++#include <memory>
++#include <new>
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -32,6 +40,39 @@ namespace AvPlayer {
+ 
+ namespace {
+ 
++#ifdef _WIN32
++struct RetiredVideoCodec {
++    AVCodecContext* codec;
++    HMODULE library;
++};
++std::atomic_flag retiringVideoCodec = ATOMIC_FLAG_INIT;
++
++void CALLBACK finishVideoCodec(PTP_CALLBACK_INSTANCE instance, void* user) {
++    std::unique_ptr<RetiredVideoCodec> job(static_cast<RetiredVideoCodec*>(user));
++    FreeLibraryWhenCallbackReturns(instance, job->library);
++    avcodec_free_context(&job->codec);
++    retiringVideoCodec.clear(std::memory_order_release);
++}
++
++bool retireVideoCodec(AVCodecContext*& codec) {
++    if (!codec || retiringVideoCodec.test_and_set(std::memory_order_acquire)) return false;
++    HMODULE library = nullptr;
++    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                           reinterpret_cast<LPCWSTR>(&retiringVideoCodec), &library)) {
++        auto* job = new (std::nothrow) RetiredVideoCodec{codec, library};
++        if (job && TrySubmitThreadpoolCallback(finishVideoCodec, job, nullptr)) {
++            codec = nullptr;
++            return true;
++        }
++        delete job;
++        FreeLibrary(library);
++    }
++    retiringVideoCodec.clear(std::memory_order_release);
++    return false;
++}
++#endif
++
++
+ constexpr std::uint32_t VideoPitchAlignment = 256;
+ constexpr std::uint32_t VideoHeightAlignment = 16;
+ constexpr std::uint32_t VideoBufferAlignment = 0x100;
+@@ -366,7 +407,7 @@ public:
+         for (auto* decoder : {&video, &audio}) {
+             if (decoder->thread.joinable()) decoder->thread.join();
+         }
+-        releaseDecoders();
++        releaseDecoders(true);
+         for (auto* decoder : {&video, &audio}) {
+             if (decoder->switchTo >= 0) decoder->stream = decoder->switchTo;
+             decoder->switchTo = -1;
+@@ -767,7 +808,7 @@ private:
+         return true;
+     }
+ 
+-    void releaseDecoders() {
++    void releaseDecoders([[maybe_unused]] bool stopped = false) {
+         const auto& memory = settings.memory;
+         for (auto* decoder : {&video, &audio}) {
+             for (auto& item : decoder->packets) av_packet_free(&item.packet);
+@@ -785,6 +826,10 @@ private:
+                 }
+             }
+             decoder->allocated.clear();
++#ifdef _WIN32
++            if (stopped && decoder->video && audio.stream < 0 && decoder->context &&
++                (decoder->context->active_thread_type & FF_THREAD_FRAME) && retireVideoCodec(decoder->context)) continue;
++#endif
+             avcodec_free_context(&decoder->context);
+         }
+         sws_freeContext(scaler);
+diff --git a/core/libs/prx/libc/include/GuestArena.hpp b/core/libs/prx/libc/include/GuestArena.hpp
+index 3e93d29..db72565 100644
+--- a/core/libs/prx/libc/include/GuestArena.hpp
++++ b/core/libs/prx/libc/include/GuestArena.hpp
+@@ -111,6 +111,10 @@ void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes,
+ void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+ void GuestArenaForgetSection_nid_postfix(void* section);
+ bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
++void GuestArenaBeginImportGuard_nid_no_patch(const std::uintptr_t* starts, const std::size_t* sizes, std::size_t count);
++void GuestArenaEndImportGuard_nid_no_patch();
++void GuestArenaAwaitImportGuard_nid_no_patch(std::uintptr_t address);
++void GuestArenaImportGuardCounts_nid_no_patch(std::uint64_t* guards, std::uint64_t* guardedSubpages, std::uint64_t* waits);
+ void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
+ bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
+ #else
+diff --git a/core/libs/prx/libc/include/WindowsMappings.hpp b/core/libs/prx/libc/include/WindowsMappings.hpp
+index e1ce14e..fb40cf2 100644
+--- a/core/libs/prx/libc/include/WindowsMappings.hpp
++++ b/core/libs/prx/libc/include/WindowsMappings.hpp
+@@ -21,6 +21,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <shared_mutex>
+ #include <unordered_map>
+ #include <vector>
+ #include <stdexcept>
+@@ -280,11 +281,15 @@ public:
+     void Map(void* address, std::size_t bytes, HANDLE section, std::uint64_t offset, DWORD protection, bool watched = false, bool resident = false, DWORD viewProtection = PAGE_EXECUTE_READWRITE, std::size_t sectionBytes = SIZE_MAX, std::vector<std::pair<std::uintptr_t, std::size_t>>* createdPrivate = nullptr) {
+         if (sectionBytes < bytes && (resident || sectionBytes == 0 || bytes - sectionBytes >= pageBytes)) throw std::runtime_error("shared guest mapping extends a whole page past its section");
+         settleTraps(reinterpret_cast<std::uintptr_t>(address), bytes);
++        const auto waited = mapTiming ? counterNanos() : 0;
+         const SiteLock lock(mutex, MappingLockCaller::Map);
++        const MapTimed timed(*this, bytes, waited);
+         forgetCollectable();
+         auto cursor = reinterpret_cast<std::uintptr_t>(address);
+         if (createdPrivate != nullptr) createdPrivate->reserve(createdPrivate->size() + bytes / pageBytes);
++        const auto resetting = mapTiming ? counterNanos() : 0;
+         reset(cursor, bytes);
++        if (mapTiming) mapTimes.resetNanos += counterNanos() - resetting;
+         if (resident) watchResident = watched;
+         HANDLE duplicate = nullptr;
+         if (!DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) fail("keep shared guest section");
+@@ -311,8 +316,6 @@ public:
+             const auto shared = found->second->page.lock();
+             return !found->second->stored && (!shared || shared->aliases.empty());
+         };
+-        const bool perPage = !resident && sectionBytes == SIZE_MAX;
+-        if (perPage) commitSection(section, offset, bytes);
+         for (std::size_t done = 0; done < bytes;) {
+             const auto base = cursor + done;
+             if (single(done)) {
+@@ -380,11 +383,13 @@ public:
+                 pages.emplace_back(slot, shared);
+                 runBytes += pageBytes;
+             } while (done + runBytes < bytes && !single(done + runBytes));
+-            if (!perPage) commitSection(section, offset + done, runBytes);
++            const auto viewing = mapTiming ? counterNanos() : 0;
+             split(base, runBytes);
+             mapRun(base, runBytes, section, offset + done);
++            commitRun(base, runBytes, section, offset + done);
+             DWORD previous;
+             if (!VirtualProtect(reinterpret_cast<void*>(base), runBytes, protection, &previous)) fail("protect shared guest pages");
++            if (mapTiming) mapTimes.viewNanos += counterNanos() - viewing;
+             forgetCollectable();
+             for (std::size_t at = 0; at < runBytes; at += pageBytes) {
+                 auto& [slot, shared] = pages[at / pageBytes];
+@@ -418,6 +423,7 @@ public:
+     }
+ 
+     void Pin(std::uintptr_t address, std::size_t bytes) {
++        AwaitImport(address, bytes);
+         settleTraps(address, bytes);
+         const SiteLock lock(mutex, MappingLockCaller::Pin);
+         releaseTraps(address, address + bytes);
+@@ -511,8 +517,181 @@ public:
+         *skipped = readChecksSkipped.load(std::memory_order_relaxed);
+     }
+ 
++    void BeginImportGuard(const std::uintptr_t* starts, const std::size_t* sizes, std::size_t count) {
++        importGate.lock();
++        importOwner.store(GetCurrentThreadId(), std::memory_order_release);
++        const SiteLock lock(mutex, MappingLockCaller::Other);
++        importGuarding = true;
++        importGuards.fetch_add(1, std::memory_order_relaxed);
++        importRanges.clear();
++        for (std::size_t index = 0; index < count; ++index) importRanges.emplace_back(starts[index], starts[index] + sizes[index]);
++        if (count <= importPublishedRanges) {
++            for (std::size_t index = 0; index < count; ++index) {
++                importPublished[index * 2].store(starts[index]);
++                importPublished[index * 2 + 1].store(starts[index] + sizes[index]);
++            }
++            importPublishedCount.store(static_cast<std::uint32_t>(count));
++        } else {
++            importPublishedCount.store(importPublishedAll);
++        }
++        if (track.Enabled()) return;
++        std::uintptr_t regionStart = 0;
++        std::uintptr_t regionEnd = 0;
++        bool regionWritable = false;
++        const auto hostWritable = [&](std::uintptr_t from, std::uintptr_t to) {
++            for (auto at = from; at < to; at = std::min(to, regionEnd)) {
++                if (at < regionStart || at >= regionEnd) {
++                    MEMORY_BASIC_INFORMATION memory{};
++                    if (VirtualQuery(reinterpret_cast<void*>(at), &memory, sizeof(memory)) != sizeof(memory)) return false;
++                    regionStart = at;
++                    regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
++                    regionWritable = memory.State == MEM_COMMIT && writable(memory.Protect);
++                }
++                if (!regionWritable) return false;
++            }
++            return true;
++        };
++        std::uint32_t group = 0;
++        std::uintptr_t runStart = 0;
++        std::uintptr_t runEnd = 0;
++        std::uintptr_t runRegion = 0;
++        DWORD runProtection = 0;
++        std::size_t runFirst = 0;
++        const auto flush = [&] {
++            if (runEnd == runStart) return;
++            DWORD previous;
++            if (runEnd - runStart == pageBytes || !VirtualProtect(reinterpret_cast<void*>(runStart), runEnd - runStart, runProtection, &previous)) {
++                for (auto at = runFirst; at < importGuarded.size(); ++at) protectSubpages(importGuarded[at].base, allSubpages, runProtection, "guard a host memory import");
++            }
++            runStart = runEnd = 0;
++        };
++        std::uint64_t armedSubpages = 0;
++        for (std::size_t index = 0; index < count; ++index) {
++            const auto start = starts[index];
++            const auto end = start + sizes[index];
++            for (auto it = views.lower_bound(start & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
++                auto& view = it->second;
++                if (view.resident || !writable(view.protection) || view.hostWrites != 0 || view.page->pins != 0) continue;
++                const auto wanted = static_cast<std::uint8_t>(subpagesOf(it->first, start, end) & ~view.armed & ~view.trapped);
++                if (wanted == 0) continue;
++                const DWORD protection = view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
++                std::uint8_t arming = 0;
++                if (wanted == allSubpages && view.viewBytes == pageBytes && hostWritable(it->first, it->first + pageBytes) && regionStart <= it->first && regionEnd >= it->first + pageBytes) {
++                    arming = allSubpages;
++                    if (runEnd == runStart || it->first != runEnd || regionEnd != runRegion || protection != runProtection) {
++                        flush();
++                        ++group;
++                        runStart = it->first;
++                        runRegion = regionEnd;
++                        runProtection = protection;
++                        runFirst = importGuarded.size();
++                    }
++                    runEnd = it->first + pageBytes;
++                } else {
++                    flush();
++                    for (std::size_t sub = 0; sub < subpages; ++sub) {
++                        const auto bit = static_cast<std::uint8_t>(1u << sub);
++                        if ((wanted & bit) != 0 && hostWritable(it->first + sub * subpageBytes, it->first + (sub + 1) * subpageBytes)) arming |= bit;
++                    }
++                    if (arming == 0) continue;
++                    ++group;
++                    protectView(it->first, view, arming, protection, "guard a host memory import");
++                }
++                view.armed |= arming;
++                view.guarded |= arming;
++                importGuarded.push_back({it->first, group});
++                armedSubpages += static_cast<std::uint64_t>(std::popcount(arming));
++            }
++            flush();
++        }
++        importGuardedSubpages.fetch_add(armedSubpages, std::memory_order_relaxed);
++    }
++
++    void EndImportGuard() {
++        {
++            const SiteLock lock(mutex, MappingLockCaller::Other);
++            std::uintptr_t runStart = 0;
++            std::uintptr_t runEnd = 0;
++            DWORD runProtection = 0;
++            std::uint32_t runGroup = 0;
++            const auto flush = [&] {
++                if (runEnd == runStart) return;
++                DWORD previous;
++                if (runEnd - runStart == pageBytes || !VirtualProtect(reinterpret_cast<void*>(runStart), runEnd - runStart, runProtection, &previous)) {
++                    for (auto at = runStart; at < runEnd; at += pageBytes) protectSubpages(at, allSubpages, runProtection, "end the guard of a host memory import");
++                }
++                runStart = runEnd = 0;
++            };
++            for (const auto& guarded : importGuarded) {
++                const auto found = views.find(guarded.base);
++                if (found == views.end()) continue;
++                auto& view = found->second;
++                const auto opened = static_cast<std::uint8_t>(view.armed & view.guarded);
++                view.guarded = 0;
++                if (view.resident || opened == 0 || !writable(view.protection)) continue;
++                view.armed &= static_cast<std::uint8_t>(~opened);
++                if (opened == allSubpages && view.viewBytes == pageBytes && view.trapped == 0) {
++                    if (runEnd == runStart || guarded.base != runEnd || guarded.group != runGroup || view.protection != runProtection) {
++                        flush();
++                        runStart = guarded.base;
++                        runGroup = guarded.group;
++                        runProtection = view.protection;
++                    }
++                    runEnd = guarded.base + pageBytes;
++                    continue;
++                }
++                flush();
++                protectView(guarded.base, view, opened, view.protection, "end the guard of a host memory import");
++            }
++            flush();
++            importGuarded.clear();
++            importPublishedCount.store(0);
++            importRanges.clear();
++            importGuarding = false;
++        }
++        importOwner.store(0, std::memory_order_release);
++        importGate.unlock();
++    }
++
++    void AwaitImport(std::uintptr_t address, std::size_t bytes) {
++        const auto owner = importOwner.load(std::memory_order_acquire);
++        if (owner == 0 || owner == GetCurrentThreadId()) return;
++        const auto count = importPublishedCount.load();
++        if (count == 0) return;
++        if (count != importPublishedAll) {
++            bool covered = false;
++            for (std::uint32_t index = 0; index < count && !covered; ++index) covered = address < importPublished[index * 2 + 1].load() && importPublished[index * 2].load() < address + std::max<std::size_t>(bytes, 1);
++            if (!covered) return;
++        }
++        importWaits.fetch_add(1, std::memory_order_relaxed);
++        const std::shared_lock wait(importGate);
++    }
++
++    bool importCovers(std::uintptr_t address) const {
++        for (const auto& [start, end] : importRanges) {
++            if (address >= start && address < end) return true;
++        }
++        return false;
++    }
++
++    void ImportGuardCounts(std::uint64_t* guards, std::uint64_t* guardedSubpages, std::uint64_t* waits) const {
++        *guards = importGuards.load(std::memory_order_relaxed);
++        *guardedSubpages = importGuardedSubpages.load(std::memory_order_relaxed);
++        *waits = importWaits.load(std::memory_order_relaxed);
++    }
++
+     bool HandleWrite(std::uintptr_t address) {
+-        const SiteLock lock(mutex, MappingLockCaller::HandleWrite);
++        for (;;) {
++            {
++                const SiteLock lock(mutex, MappingLockCaller::HandleWrite);
++                if (!importGuarding || importOwner.load(std::memory_order_relaxed) == GetCurrentThreadId() || !importCovers(address)) return handleWriteLocked(address);
++            }
++            importWaits.fetch_add(1, std::memory_order_relaxed);
++            const std::shared_lock wait(importGate);
++        }
++    }
++
++    bool handleWriteLocked(std::uintptr_t address) {
+         const auto base = address & ~(pageBytes - 1);
+         const auto found = views.find(base);
+         if (found == views.end() || !writable(found->second.protection)) return false;
+@@ -553,6 +732,7 @@ public:
+         const auto last = physical.lower_bound(std::make_pair(key + 1, std::uint64_t{0}));
+         bool blank = std::none_of(first, last, [](const auto& entry) { return entry.second->stored || !entry.second->page.expired(); });
+         physical.erase(first, last);
++        committedSections.erase(key);
+         for (auto run = residentIndex.lower_bound(std::make_pair(key, std::uint64_t{0})); run != residentIndex.end() && run->first.first == key; run = residentIndex.erase(run)) blank = false;
+         return blank;
+     }
+@@ -581,6 +761,7 @@ public:
+     }
+ 
+     bool beginHostWrite(std::uintptr_t address, std::size_t bytes, bool store, std::uint64_t* token) {
++        AwaitImport(address, bytes);
+         if (store) settleTraps(address, bytes);
+         const bool ranged = rangedHostWrites();
+         const SiteLock lock(mutex, LockSite::Other, ranged ? address : 0, ranged ? address + bytes : UINTPTR_MAX, MappingLockCaller::BeginHostWrite);
+@@ -1088,6 +1269,7 @@ public:
+                     for (const auto alias : view.page->aliases) {
+                         auto& other = views.at(alias);
+                         if (other.resident) continue;
++                        other.guarded &= static_cast<std::uint8_t>(~settled);
+                         const auto arming = static_cast<std::uint8_t>(settled & ~other.armed);
+                         if (!writable(other.protection) || arming == 0) continue;
+                         if (other.hostWrites != 0) {
+@@ -2177,6 +2359,7 @@ private:
+         std::uint8_t unreported = 0;
+         std::uint64_t born = 0;
+         std::uint8_t trapped = 0;
++        std::uint8_t guarded = 0;
+     };
+     struct Run {
+         std::uintptr_t end;
+@@ -2363,6 +2546,81 @@ private:
+         if (collection == Collection::Fresh) flushReset(stop);
+     }
+ 
++    static std::uint64_t counterNanos() {
++        LARGE_INTEGER ticks{};
++        LARGE_INTEGER rate{};
++        QueryPerformanceCounter(&ticks);
++        QueryPerformanceFrequency(&rate);
++        const auto whole = static_cast<std::uint64_t>(ticks.QuadPart / rate.QuadPart);
++        const auto part = static_cast<std::uint64_t>(ticks.QuadPart % rate.QuadPart);
++        return whole * 1000000000ull + part * 1000000000ull / static_cast<std::uint64_t>(rate.QuadPart);
++    }
++
++    struct MapTimes {
++        std::uint64_t since = 0;
++        std::uint64_t calls = 0;
++        std::uint64_t bytes = 0;
++        std::uint64_t small = 0;
++        std::uint64_t large = 0;
++        std::uint64_t waitNanos = 0;
++        std::uint64_t heldNanos = 0;
++        std::uint64_t commits = 0;
++        std::uint64_t commitNanos = 0;
++        std::uint64_t resetNanos = 0;
++        std::uint64_t viewNanos = 0;
++    };
++
++    class MapTimed {
++    public:
++        MapTimed(WindowsMappings& mappings, std::size_t bytes, std::uint64_t waited) : mappings(mappings), bytes(bytes), waited(waited), entered(mappings.mapTiming ? counterNanos() : 0) {}
++
++        ~MapTimed() {
++            if (!mappings.mapTiming) return;
++            const auto now = counterNanos();
++            auto& times = mappings.mapTimes;
++            if (times.since == 0) times.since = waited;
++            ++times.calls;
++            times.bytes += bytes;
++            if (bytes <= 64u * 1024u) ++times.small;
++            if (bytes >= 1024u * 1024u) ++times.large;
++            times.waitNanos += entered - waited;
++            times.heldNanos += now - entered;
++            if (now - times.since < 100000000ull) return;
++            std::fprintf(stderr, "[map-times] start_ns=%llu end_ns=%llu calls=%llu bytes=%llu small=%llu large=%llu wait_ns=%llu held_ns=%llu commits=%llu commit_ns=%llu reset_ns=%llu view_ns=%llu\n", static_cast<unsigned long long>(times.since), static_cast<unsigned long long>(now), static_cast<unsigned long long>(times.calls), static_cast<unsigned long long>(times.bytes), static_cast<unsigned long long>(times.small), static_cast<unsigned long long>(times.large), static_cast<unsigned long long>(times.waitNanos), static_cast<unsigned long long>(times.heldNanos), static_cast<unsigned long long>(times.commits), static_cast<unsigned long long>(times.commitNanos), static_cast<unsigned long long>(times.resetNanos), static_cast<unsigned long long>(times.viewNanos));
++            times = {};
++        }
++
++        MapTimed(const MapTimed&) = delete;
++        MapTimed& operator=(const MapTimed&) = delete;
++
++    private:
++        WindowsMappings& mappings;
++        std::size_t bytes;
++        std::uint64_t waited;
++        std::uint64_t entered;
++    };
++
++    class CommitTimed {
++    public:
++        explicit CommitTimed(WindowsMappings& mappings) : mappings(mappings), entered(mappings.mapTiming ? counterNanos() : 0) {}
++
++        ~CommitTimed() {
++            if (!mappings.mapTiming) return;
++            ++mappings.mapTimes.commits;
++            mappings.mapTimes.commitNanos += counterNanos() - entered;
++        }
++
++        CommitTimed(const CommitTimed&) = delete;
++        CommitTimed& operator=(const CommitTimed&) = delete;
++
++    private:
++        WindowsMappings& mappings;
++        std::uint64_t entered;
++    };
++
++    const bool mapTiming = std::getenv("APS5_MAP_TIMING") != nullptr;
++    MapTimes mapTimes;
++
+     Window open(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+         const auto lead = offset % granularity;
+         Window window;
+@@ -2387,15 +2645,27 @@ private:
+         return (bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+     }
+ 
+-    void commitSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+-        auto window = open(section, offset, bytes);
+-        const auto memory = query(reinterpret_cast<std::uintptr_t>(window.bytes));
+-        if ((memory.State != MEM_COMMIT || memory.RegionSize < bytes) && !VirtualAlloc(window.bytes, bytes, MEM_COMMIT, PAGE_READWRITE)) {
++    void commitRun(std::uintptr_t base, std::size_t bytes, HANDLE section, std::uint64_t offset) {
++        auto& known = committedSections[reinterpret_cast<std::uintptr_t>(section)];
++        auto from = offset;
++        auto to = offset + bytes;
++        if (const auto next = known.upper_bound(from); next != known.begin() && std::prev(next)->second >= to) return;
++        const CommitTimed timed(*this);
++        if (!VirtualAlloc(reinterpret_cast<void*>(base), bytes, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
+             const auto error = GetLastError();
+-            close(window);
++            unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), MEM_PRESERVE_PLACEHOLDER);
+             throw std::system_error(static_cast<int>(error), std::system_category(), "commit direct memory pages");
+         }
+-        close(window);
++        auto next = known.upper_bound(from);
++        if (next != known.begin() && std::prev(next)->second >= from) {
++            --next;
++            from = next->first;
++        }
++        while (next != known.end() && next->first <= to) {
++            to = std::max(to, next->second);
++            next = known.erase(next);
++        }
++        known.emplace(from, to);
+     }
+ 
+     void mapShared(std::uintptr_t base, HANDLE section, std::uint64_t offset, DWORD protection, DWORD viewProtection = PAGE_EXECUTE_READWRITE, std::size_t sectionBytes = pageBytes, bool committed = false) {
+@@ -3023,6 +3293,7 @@ private:
+         return position != views.end() && position->first == base ? position : views.end();
+     }
+     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::shared_ptr<Physical>> physical;
++    std::map<std::uintptr_t, std::map<std::uint64_t, std::uint64_t>> committedSections;
+     std::map<std::uintptr_t, Run> residentRuns;
+     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::map<std::uintptr_t, Run>::iterator> residentIndex;
+     std::vector<std::shared_ptr<Saved>> savedPool;
+@@ -3271,6 +3542,22 @@ private:
+     };
+ 
+     SiteMutex mutex;
++    std::shared_mutex importGate;
++    std::atomic<DWORD> importOwner{0};
++    bool importGuarding = false;
++    struct ImportGuarded {
++        std::uintptr_t base;
++        std::uint32_t group;
++    };
++    std::vector<ImportGuarded> importGuarded;
++    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> importRanges;
++    static constexpr std::size_t importPublishedRanges = 16;
++    static constexpr std::uint32_t importPublishedAll = UINT32_MAX;
++    std::array<std::atomic<std::uintptr_t>, importPublishedRanges * 2> importPublished{};
++    std::atomic<std::uint32_t> importPublishedCount{0};
++    std::atomic<std::uint64_t> importGuards{0};
++    std::atomic<std::uint64_t> importGuardedSubpages{0};
++    std::atomic<std::uint64_t> importWaits{0};
+     std::atomic<std::uint64_t> trappedViews{0};
+     std::map<std::uintptr_t, std::uintptr_t> privateTraps;
+     std::atomic<TrapResolver> trapResolver{nullptr};
+diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
+index 90f8c4f..da34993 100644
+--- a/core/libs/prx/libc/src/General.cpp
++++ b/core/libs/prx/libc/src/General.cpp
+@@ -95,11 +95,24 @@ struct RestoreErrno {
+     ~RestoreErrno() { errno = value; }
+ };
+ 
++#ifdef _WIN32
++bool OnOwnStack(std::uintptr_t start, std::size_t bytes) {
++    const auto* stack = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
++    const auto limit = reinterpret_cast<std::uintptr_t>(stack->StackLimit);
++    const auto base = reinterpret_cast<std::uintptr_t>(stack->StackBase);
++    return start >= limit && start < base && bytes <= base - start;
++}
++#endif
++
+ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bool prepare = true) {
+     const RestoreErrno restore;
+     if (prepare) GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+ #ifdef _WIN32
+     if (GuestArena::GuestArenaCopyOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
++    if (OnOwnStack(reinterpret_cast<std::uintptr_t>(source), bytes)) {
++        std::memcpy(destination, source, bytes);
++        return true;
++    }
+     SIZE_T copied = 0;
+     return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
+ #elif defined(__linux__)
+@@ -922,8 +935,74 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
+     return true;
+ }
+ 
++namespace {
++
++struct GuestWriteEntry {
++    std::uint64_t destination;
++    std::uint64_t value;
++    std::uint64_t caller;
++    std::uint64_t ticks;
++    std::uint32_t bytes;
++    std::uint32_t thread;
++};
++
++constexpr std::uint64_t GuestWriteEntries = 1u << 18;
++std::atomic<GuestWriteEntry*> g_guestWrites{nullptr};
++std::atomic<std::uint64_t> g_guestWriteCount{0};
++
++bool GuestWriteLogEnabled() {
++    static const bool enabled = std::getenv("APS5_GUEST_WRITE_LOG") != nullptr;
++    return enabled;
++}
++
++void NoteGuestWrite(const void* destination, const void* source, std::size_t bytes, const void* caller) {
++    auto* ring = g_guestWrites.load(std::memory_order_acquire);
++    if (ring == nullptr) {
++        auto* fresh = static_cast<GuestWriteEntry*>(std::calloc(GuestWriteEntries, sizeof(GuestWriteEntry)));
++        if (fresh == nullptr) return;
++        if (g_guestWrites.compare_exchange_strong(ring, fresh)) ring = fresh;
++        else std::free(fresh);
++    }
++    std::uint64_t value = 0;
++    std::memcpy(&value, source, bytes < sizeof(value) ? bytes : sizeof(value));
++    auto& entry = ring[g_guestWriteCount.fetch_add(1, std::memory_order_relaxed) % GuestWriteEntries];
++    entry.destination = reinterpret_cast<std::uint64_t>(destination);
++    entry.value = value;
++    entry.caller = reinterpret_cast<std::uint64_t>(caller);
++#ifdef _WIN32
++    LARGE_INTEGER ticks;
++    QueryPerformanceCounter(&ticks);
++    entry.ticks = static_cast<std::uint64_t>(ticks.QuadPart);
++    entry.thread = GetCurrentThreadId();
++#endif
++    entry.bytes = static_cast<std::uint32_t>(bytes);
++}
++
++}
++
++void GuestWriteLogDump() {
++#ifdef _WIN32
++    auto* ring = g_guestWrites.load(std::memory_order_acquire);
++    if (ring == nullptr) return;
++    char name[64];
++    std::snprintf(name, sizeof(name), "aps5-guest-writes-%lu.bin", static_cast<unsigned long>(GetCurrentProcessId()));
++    if (std::FILE* file = std::fopen(name, "wb")) {
++        const std::uint64_t count = g_guestWriteCount.load(std::memory_order_relaxed);
++        LARGE_INTEGER ticks, frequency;
++        QueryPerformanceCounter(&ticks);
++        QueryPerformanceFrequency(&frequency);
++        const std::uint64_t header[4] = {count, GuestWriteEntries, static_cast<std::uint64_t>(ticks.QuadPart), static_cast<std::uint64_t>(frequency.QuadPart)};
++        std::fwrite(header, sizeof(header), 1, file);
++        std::fwrite(ring, sizeof(GuestWriteEntry), GuestWriteEntries, file);
++        std::fclose(file);
++        std::fprintf(stderr, "[guest-writes] %llu writes of the runtime into guest memory, the last %llu saved to %s\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(count < GuestWriteEntries ? count : GuestWriteEntries), name);
++    }
++#endif
++}
++
+ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
+     if (bytes == 0) return true;
++    if (GuestWriteLogEnabled()) NoteGuestWrite(destination, source, bytes, __builtin_return_address(0));
+     const auto start = reinterpret_cast<std::uintptr_t>(destination);
+     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+     const RestoreErrno restore;
+@@ -931,6 +1010,10 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
+     if (!guard.Open()) return false;
+ #ifdef _WIN32
+     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
++    if (OnOwnStack(start, bytes)) {
++        std::memcpy(destination, source, bytes);
++        return true;
++    }
+     for (auto address = start; address < start + bytes;) {
+         MEMORY_BASIC_INFORMATION memory{};
+         if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+diff --git a/core/libs/prx/libc/src/GuestArena.cpp b/core/libs/prx/libc/src/GuestArena.cpp
+index f9878b7..d9518a5 100644
+--- a/core/libs/prx/libc/src/GuestArena.cpp
++++ b/core/libs/prx/libc/src/GuestArena.cpp
+@@ -859,6 +859,22 @@ bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
+     return WindowsMappings::Get().HandleWrite(address);
+ }
+ 
++void GuestArenaBeginImportGuard_nid_no_patch(const std::uintptr_t* starts, const std::size_t* sizes, std::size_t count) {
++    WindowsMappings::Get().BeginImportGuard(starts, sizes, count);
++}
++
++void GuestArenaEndImportGuard_nid_no_patch() {
++    WindowsMappings::Get().EndImportGuard();
++}
++
++void GuestArenaAwaitImportGuard_nid_no_patch(std::uintptr_t address) {
++    WindowsMappings::Get().AwaitImport(address, 1);
++}
++
++void GuestArenaImportGuardCounts_nid_no_patch(std::uint64_t* guards, std::uint64_t* guardedSubpages, std::uint64_t* waits) {
++    WindowsMappings::Get().ImportGuardCounts(guards, guardedSubpages, waits);
++}
++
+ bool GuestPageTrackEnabled_nid_no_patch() {
+     return WindowsPageTrack::Get().Enabled();
+ }
+diff --git a/core/libs/prx/libc/src/specifics/windows/CrashReport.cpp b/core/libs/prx/libc/src/specifics/windows/CrashReport.cpp
+index 00f8c51..3b0aeab 100644
+--- a/core/libs/prx/libc/src/specifics/windows/CrashReport.cpp
++++ b/core/libs/prx/libc/src/specifics/windows/CrashReport.cpp
+@@ -26,6 +26,8 @@
+ #include <mutex>
+ #include "Sse4aEmulation.hpp"
+ 
++void GuestWriteLogDump();
++
+ namespace {
+ 
+ // The reporter runs on a faulting thread that may itself hold the CRT stream lock (a fault inside
+@@ -385,6 +387,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
+         if (handled && unframedSite != 0) RefuseUnframedFault(unframedSite);
+         return handled;
+     };
++    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2 && info->ExceptionRecord->ExceptionInformation[0] == 1) GuestArena::GuestArenaAwaitImportGuard_nid_no_patch(static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]));
+ #if defined(ANYPS5_KYTY)
+     if ((((info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) && info->ExceptionRecord->NumberParameters >= 2) || info->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP) && served(GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info))) return EXCEPTION_CONTINUE_EXECUTION;
+ #endif
+@@ -417,6 +420,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
+         LocalFree(description);
+     }
+     Report("\nFATAL: unhandled exception 0x%08lx on thread %lu '%s'\n", record->ExceptionCode, GetCurrentThreadId(), threadName);
++    GuestWriteLogDump();
+     DescribeAddress(context->Rip, line, sizeof(line));
+     Report("  rip %s\n", line);
+     if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+diff --git a/core/libs/prx/libc/tests/GuestGpuFault.cpp b/core/libs/prx/libc/tests/GuestGpuFault.cpp
+new file mode 100644
+index 0000000..99f9de0
+--- /dev/null
++++ b/core/libs/prx/libc/tests/GuestGpuFault.cpp
+@@ -0,0 +1,442 @@
++#include "prx/libc/include/Api.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/GuestArena.hpp"
++#include "prx/libc/include/GuestWriteWatch.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++#include "prx/libkernel/include/Api.hpp"
++
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <csignal>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <thread>
++#include <ucontext.h>
++#include <unistd.h>
++#include <vector>
++
++#if !defined(ANYPS5_KYTY)
++#error "guest_gpu_fault_tests checks the fault chain of the kyty backend"
++#endif
++
++namespace {
++
++constexpr int GuestSigsegv = 11;
++constexpr std::uint64_t ErrorWrite = 1u << 1;
++constexpr std::uint64_t ErrorFetch = 1u << 4;
++
++enum class Access { Read, Write, Execute };
++
++std::size_t page = 0;
++std::byte* owned = nullptr;
++std::size_t ownedBytes = 0;
++int ownedFile = -1;
++std::byte* codePage = nullptr;
++
++std::atomic<int> calls{0};
++std::atomic<int> lastSignal{0};
++std::atomic<std::uintptr_t> lastAddress{0};
++std::atomic<int> lastAccess{-1};
++std::atomic<bool> asyncHeld{true};
++std::atomic<bool> faultsUnblocked{true};
++std::atomic<bool> raiseInside{false};
++std::atomic<bool> declineAll{false};
++std::atomic<bool> inGpuHandler{false};
++std::atomic<int> usr1Count{0};
++std::atomic<int> usr1DuringGpu{0};
++std::atomic<int> guestCalls{0};
++std::atomic<int> prepared{0};
++std::atomic<std::uintptr_t> preparedAddress{0};
++std::atomic<std::size_t> preparedBytes{0};
++std::atomic<bool> prepareOpens{false};
++
++void Check(bool value, int line) {
++    if (value) return;
++    std::fprintf(stderr, "gpu fault check failed at line %d\n", line);
++    std::fflush(stderr);
++    std::_Exit(1);
++}
++#define Require(value) Check((value), __LINE__)
++
++pid_t Tid() {
++    return static_cast<pid_t>(syscall(SYS_gettid));
++}
++
++std::byte* Page(std::size_t index) {
++    return owned + index * page;
++}
++
++bool Owned(std::uintptr_t address) {
++    const auto begin = reinterpret_cast<std::uintptr_t>(owned);
++    const auto code = reinterpret_cast<std::uintptr_t>(codePage);
++    return (address >= begin && address < begin + ownedBytes) || (codePage != nullptr && address >= code && address < code + page);
++}
++
++Access Decode(void* context) {
++    const auto error = static_cast<std::uint64_t>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_ERR]);
++    if ((error & ErrorFetch) != 0) return Access::Execute;
++    if ((error & ErrorWrite) != 0) return Access::Write;
++    return Access::Read;
++}
++
++bool GpuFault(int signal, siginfo_t* info, void* context) {
++    inGpuHandler.store(true);
++    sigset_t current;
++    pthread_sigmask(SIG_BLOCK, nullptr, &current);
++    if (sigismember(&current, SIGUSR1) != 1 || sigismember(&current, SIGALRM) != 1) asyncHeld.store(false);
++    const int otherFault = signal == SIGSEGV ? SIGBUS : SIGSEGV;
++    for (const int synchronous : {otherFault, SIGILL, SIGFPE, SIGTRAP, SIGABRT})
++        if (sigismember(&current, synchronous) != 0) faultsUnblocked.store(false);
++    errno = EINTR;
++    if (raiseInside.load()) syscall(SYS_tgkill, getpid(), Tid(), SIGUSR1);
++    const auto address = reinterpret_cast<std::uintptr_t>(info->si_addr);
++    calls.fetch_add(1);
++    lastSignal.store(signal);
++    lastAddress.store(address);
++    const auto access = Decode(context);
++    lastAccess.store(static_cast<int>(access));
++    bool handled = false;
++    if (!declineAll.load() && Owned(address)) {
++        const auto at = address & ~(static_cast<std::uintptr_t>(page) - 1);
++        if (signal == SIGBUS) {
++            handled = ftruncate(ownedFile, static_cast<off_t>(ownedBytes)) == 0;
++        } else {
++            const int protection = access == Access::Execute ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE;
++            handled = mprotect(reinterpret_cast<void*>(at), page, protection) == 0;
++        }
++    }
++    inGpuHandler.store(false);
++    return handled;
++}
++
++void Usr1(int, siginfo_t*, void*) {
++    usr1Count.fetch_add(1);
++    if (inGpuHandler.load()) usr1DuringGpu.fetch_add(1);
++}
++
++void APS5_VABI CountGuestSegv(int) {
++    guestCalls.fetch_add(1);
++}
++
++void APS5_VABI CountGuestException(int, void*) {
++    guestCalls.fetch_add(1);
++}
++
++void SetGuestSegv(std::uintptr_t handler) {
++    GuestSigaction action{};
++    action.handler = handler;
++    Require(sigaction_nid_postfix(GuestSigsegv, &action, nullptr) == 0);
++}
++
++void Reset() {
++    calls.store(0);
++    lastSignal.store(0);
++    lastAddress.store(0);
++    lastAccess.store(-1);
++}
++
++sigset_t Mask() {
++    sigset_t mask;
++    pthread_sigmask(SIG_BLOCK, nullptr, &mask);
++    return mask;
++}
++
++bool SameMask(const sigset_t& first, const sigset_t& second) {
++    for (int signal = 1; signal < NSIG; ++signal)
++        if (sigismember(&first, signal) != sigismember(&second, signal)) return false;
++    return true;
++}
++
++void StoreWord(std::byte* at, std::uint32_t value) {
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    *reinterpret_cast<volatile std::uint32_t*>(at) = value;
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++}
++
++std::uint32_t LoadWord(const std::byte* at) {
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    const std::uint32_t value = *reinterpret_cast<const volatile std::uint32_t*>(at);
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    return value;
++}
++
++void RequireTrackingOff() {
++    using namespace GuestWriteWatch;
++    Require(!GuestWriteWatchAvailable_nid_postfix());
++    GuestWriteWatchRegister_nid_postfix(Page(0), 4 * page);
++    Require(!GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(Page(0)), page));
++    Require(!GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {}));
++    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr));
++    Require(!GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(Page(0)), page));
++    Require(!GuestWriteWatchTrapWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(Page(1)), page));
++    Require(!GuestWriteWatchReadTrapsHeld_nid_postfix());
++    std::uintptr_t runEnd = 0;
++    Require(GuestWriteWatchProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(Page(0)), reinterpret_cast<std::uintptr_t>(Page(4)), &runEnd) == -1);
++    ReadTrapCounts counts{};
++    GuestWriteWatchReadTrapCounts_nid_postfix(&counts);
++    Require(counts.trapped == 0 && counts.refused == 0 && counts.faults == 0);
++    Require(!GuestWriteWatchUnregister_nid_postfix(Page(0), 4 * page));
++}
++
++void RequireWrite() {
++    Reset();
++    Require(mprotect(Page(0), page, PROT_READ) == 0);
++    const auto before = Mask();
++    errno = 4321;
++    StoreWord(Page(0) + 12, 0x1234);
++    Require(errno == 4321);
++    Require(calls.load() == 1);
++    Require(lastSignal.load() == SIGSEGV);
++    Require(lastAddress.load() == reinterpret_cast<std::uintptr_t>(Page(0) + 12));
++    Require(lastAccess.load() == static_cast<int>(Access::Write));
++    Require(LoadWord(Page(0) + 12) == 0x1234);
++    Require(SameMask(before, Mask()));
++}
++
++void RequireRead() {
++    Reset();
++    StoreWord(Page(1), 77);
++    Require(mprotect(Page(1), page, PROT_NONE) == 0);
++    errno = 99;
++    Require(LoadWord(Page(1)) == 77);
++    Require(errno == 99);
++    Require(calls.load() == 1);
++    Require(lastAccess.load() == static_cast<int>(Access::Read));
++}
++
++void RequireExecute() {
++    Reset();
++    void* memory = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    Require(memory != MAP_FAILED);
++    codePage = static_cast<std::byte*>(memory);
++    auto* code = codePage;
++    code[0] = std::byte{0xb8};
++    const std::uint32_t value = 0x5a5a1234;
++    std::memcpy(code + 1, &value, sizeof(value));
++    code[5] = std::byte{0xc3};
++    Require(mprotect(code, page, PROT_READ) == 0);
++    const auto function = reinterpret_cast<std::uint32_t (*)()>(code);
++    Require(function() == value);
++    Require(calls.load() == 1);
++    Require(lastAccess.load() == static_cast<int>(Access::Execute));
++    Require(lastAddress.load() == reinterpret_cast<std::uintptr_t>(code));
++    munmap(memory, page);
++    codePage = nullptr;
++}
++
++void RequireBus() {
++    Reset();
++    Require(ftruncate(ownedFile, static_cast<off_t>(ownedBytes - page)) == 0);
++    StoreWord(Page(7) + 8, 31);
++    Require(calls.load() == 1);
++    Require(lastSignal.load() == SIGBUS);
++    Require(LoadWord(Page(7) + 8) == 31);
++}
++
++void RequireAsyncSignalsHeld() {
++    Reset();
++    asyncHeld.store(true);
++    faultsUnblocked.store(true);
++    usr1Count.store(0);
++    usr1DuringGpu.store(0);
++    raiseInside.store(true);
++    struct sigaction installed{};
++    Require(sigaction(SIGSEGV, nullptr, &installed) == 0);
++    Require(sigismember(&installed.sa_mask, SIGUSR1) == 0);
++    Require(mprotect(Page(3), page, PROT_READ) == 0);
++    const auto before = Mask();
++    StoreWord(Page(3), 5);
++    raiseInside.store(false);
++    Require(calls.load() == 1);
++    Require(asyncHeld.load());
++    Require(faultsUnblocked.load());
++    Require(usr1Count.load() == 1);
++    Require(usr1DuringGpu.load() == 0);
++    Require(SameMask(before, Mask()));
++}
++
++void RequireDeclined() {
++    Reset();
++    usr1Count.store(0);
++    usr1DuringGpu.store(0);
++    raiseInside.store(true);
++    declineAll.store(true);
++    Require(mprotect(Page(4), page, PROT_NONE) == 0);
++    const auto before = Mask();
++    std::array<std::byte, 64> copy{};
++    errno = 2468;
++    Require(!GuestCopyIn_nid_no_patch(copy.data(), Page(4), copy.size()));
++    Require(errno == 2468);
++    declineAll.store(false);
++    raiseInside.store(false);
++    Require(calls.load() == 1);
++    Require(lastAccess.load() == static_cast<int>(Access::Read));
++    Require(usr1Count.load() == 1);
++    Require(usr1DuringGpu.load() == 0);
++    Require(SameMask(before, Mask()));
++    Require(GuestCopyIn_nid_no_patch(copy.data(), Page(4), copy.size()));
++    Require(calls.load() == 2);
++}
++
++void RequireNoHandler() {
++    GuestWriteWatch::GuestWriteWatchSetGpuFaultHandler_nid_no_patch(nullptr);
++    Reset();
++    Require(mprotect(Page(5), page, PROT_NONE) == 0);
++    std::array<std::byte, 16> copy{};
++    Require(!GuestCopyIn_nid_no_patch(copy.data(), Page(5), copy.size()));
++    Require(calls.load() == 0);
++    GuestWriteWatch::GuestWriteWatchSetGpuFaultHandler_nid_no_patch(&GpuFault);
++    Require(GuestCopyIn_nid_no_patch(copy.data(), Page(5), copy.size()));
++    Require(calls.load() == 1);
++}
++
++void RequireBeforeGuestHandlers() {
++    guestCalls.store(0);
++    SetGuestSegv(reinterpret_cast<std::uintptr_t>(&CountGuestSegv));
++    Reset();
++    Require(mprotect(Page(6), page, PROT_READ) == 0);
++    StoreWord(Page(6), 1);
++    Require(calls.load() == 1);
++    Require(guestCalls.load() == 0);
++    SetGuestSegv(0);
++    Require(sceKernelInstallExceptionHandler(GuestSigsegv, reinterpret_cast<void*>(&CountGuestException)) == 0);
++    Reset();
++    Require(mprotect(Page(6), page, PROT_NONE) == 0);
++    Require(LoadWord(Page(6)) == 1);
++    Require(calls.load() == 1);
++    Require(guestCalls.load() == 0);
++    Require(sceKernelRemoveExceptionHandler(GuestSigsegv) == 0);
++}
++
++void RequireThreads() {
++    constexpr std::size_t Threads = 8;
++    constexpr std::uint32_t Rounds = 64;
++    const std::size_t bytes = Threads * page;
++    void* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    Require(memory != MAP_FAILED);
++    auto* region = static_cast<std::byte*>(memory);
++    auto* saved = owned;
++    const auto savedBytes = ownedBytes;
++    owned = region;
++    ownedBytes = bytes;
++    Reset();
++    std::vector<std::thread> threads;
++    std::atomic<int> wrong{0};
++    for (std::size_t index = 0; index < Threads; ++index) {
++        threads.emplace_back([&, index] {
++            auto* at = region + index * page;
++            for (std::uint32_t round = 1; round <= Rounds; ++round) {
++                if (mprotect(at, page, PROT_READ) != 0) wrong.fetch_add(1);
++                StoreWord(at + 4 * (round % 16), round);
++                if (LoadWord(at + 4 * (round % 16)) != round) wrong.fetch_add(1);
++            }
++        });
++    }
++    for (auto& thread : threads) thread.join();
++    Require(wrong.load() == 0);
++    Require(calls.load() == static_cast<int>(Threads * Rounds));
++    owned = saved;
++    ownedBytes = savedBytes;
++    munmap(memory, bytes);
++}
++
++bool Prepare(std::uintptr_t address, std::size_t bytes) {
++    prepared.fetch_add(1);
++    preparedAddress.store(address);
++    preparedBytes.store(bytes);
++    if (!prepareOpens.load()) return false;
++    const auto first = address & ~(static_cast<std::uintptr_t>(page) - 1);
++    const auto last = (address + bytes + page - 1) & ~(static_cast<std::uintptr_t>(page) - 1);
++    return mprotect(reinterpret_cast<void*>(first), last - first, PROT_READ | PROT_WRITE) == 0;
++}
++
++void RequireHostWrites() {
++    GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&Prepare);
++    prepared.store(0);
++    {
++        const GuestArena::HostWrite write(Page(0) + 40, 100);
++        Require(write.Open());
++    }
++    Require(prepared.load() == 1);
++    Require(preparedAddress.load() == reinterpret_cast<std::uintptr_t>(Page(0) + 40));
++    Require(preparedBytes.load() == 100);
++    Require(GuestArena::GuestArenaBeginHostWrite_nid_postfix(Page(1), 8));
++    GuestArena::GuestArenaEndHostWrite_nid_postfix(Page(1), 8);
++    Require(prepared.load() == 2);
++    {
++        const GuestArena::HostWrite empty(Page(0), 0);
++        Require(empty.Open());
++    }
++    Require(prepared.load() == 2);
++
++    int pipeEnds[2];
++    Require(pipe(pipeEnds) == 0);
++    const char text[] = "host write";
++    Require(mprotect(Page(5), page, PROT_READ) == 0);
++    Reset();
++    Require(write(pipeEnds[1], text, sizeof(text)) == static_cast<ssize_t>(sizeof(text)));
++    Require(read(pipeEnds[0], Page(5) + 16, sizeof(text)) == -1 && errno == EFAULT);
++    Require(calls.load() == 0);
++    prepareOpens.store(true);
++    {
++        const GuestArena::HostWrite write(Page(5) + 16, sizeof(text));
++        Require(write.Open());
++        Require(read(pipeEnds[0], Page(5) + 16, sizeof(text)) == static_cast<ssize_t>(sizeof(text)));
++    }
++    prepareOpens.store(false);
++    Require(std::memcmp(Page(5) + 16, text, sizeof(text)) == 0);
++    Require(calls.load() == 0);
++    close(pipeEnds[0]);
++    close(pipeEnds[1]);
++
++    GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
++    {
++        const GuestArena::HostWrite write(Page(0), 4);
++        Require(write.Open());
++    }
++    Require(prepared.load() == 3);
++}
++
++}
++
++int main() {
++    page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++    ownedBytes = 8 * page;
++    ownedFile = static_cast<int>(syscall(SYS_memfd_create, "gpu-fault", 0));
++    Require(ownedFile >= 0);
++    Require(ftruncate(ownedFile, static_cast<off_t>(ownedBytes)) == 0);
++    void* memory = mmap(nullptr, ownedBytes, PROT_READ | PROT_WRITE, MAP_SHARED, ownedFile, 0);
++    Require(memory != MAP_FAILED);
++    owned = static_cast<std::byte*>(memory);
++
++    struct sigaction usr1{};
++    usr1.sa_sigaction = &Usr1;
++    usr1.sa_flags = SA_SIGINFO;
++    sigemptyset(&usr1.sa_mask);
++    Require(sigaction(SIGUSR1, &usr1, nullptr) == 0);
++
++    RequireTrackingOff();
++    GuestWriteWatch::GuestWriteWatchSetGpuFaultHandler_nid_no_patch(&GpuFault);
++    RequireWrite();
++    RequireRead();
++    RequireExecute();
++    RequireBus();
++    RequireAsyncSignalsHeld();
++    RequireDeclined();
++    RequireNoHandler();
++    RequireBeforeGuestHandlers();
++    RequireThreads();
++    RequireHostWrites();
++    Require(asyncHeld.load());
++    Require(faultsUnblocked.load());
++    GuestWriteWatch::GuestWriteWatchSetGpuFaultHandler_nid_no_patch(nullptr);
++    std::puts("gpu fault chain tests passed");
++    return 0;
++}
+diff --git a/core/libs/prx/libc/tests/GuestGuardedCopy.cpp b/core/libs/prx/libc/tests/GuestGuardedCopy.cpp
+new file mode 100644
+index 0000000..b5bf4f6
+--- /dev/null
++++ b/core/libs/prx/libc/tests/GuestGuardedCopy.cpp
+@@ -0,0 +1,308 @@
++#include "prx/libc/include/Api.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++#include "prx/libc/include/specifics/linux/GuardedCopy.hpp"
++#include "prx/libkernel/include/Api.hpp"
++
++#include <atomic>
++#include <cerrno>
++#include <csignal>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <initializer_list>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++#include <stdexcept>
++#include <string_view>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr int GuestSigsegv = 11;
++constexpr std::size_t Sizes[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 255, 4096, 8192};
++
++std::size_t page = 0;
++std::atomic<int> guestCalls{0};
++
++void Check(bool value, int line) {
++    if (value) return;
++    std::fprintf(stderr, "guarded copy check failed at line %d\n", line);
++    std::fflush(stderr);
++    std::_Exit(1);
++}
++#define Require(value) Check((value), __LINE__)
++
++bool In(void* destination, const void* source, std::size_t bytes) {
++    errno = 12345;
++    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
++    Require(errno == 12345);
++    return copied;
++}
++
++bool InUnsynced(void* destination, const void* source, std::size_t bytes) {
++    errno = 12345;
++    const bool copied = GuestCopyInUnsynced_nid_no_patch(destination, source, bytes);
++    Require(errno == 12345);
++    return copied;
++}
++
++std::byte* Map(std::size_t pages, int protection) {
++    void* memory = mmap(nullptr, pages * page, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    Require(memory != MAP_FAILED);
++    return static_cast<std::byte*>(memory);
++}
++
++void Fill(std::byte* bytes, std::size_t count, unsigned seed) {
++    for (std::size_t index = 0; index < count; ++index) bytes[index] = static_cast<std::byte>((index * 131 + seed) & 0xff);
++}
++
++void RequireCopies() {
++    std::vector<std::byte> source(1024);
++    std::vector<std::byte> destination(1024);
++    Fill(source.data(), source.size(), 7);
++    for (std::size_t bytes = 0; bytes <= 300; ++bytes) {
++        for (std::size_t from = 0; from < 16; from += 3) {
++            for (std::size_t to = 0; to < 16; to += 5) {
++                std::memset(destination.data(), 0xee, destination.size());
++                Require(In(destination.data() + 64 + to, source.data() + from, bytes));
++                Require(std::memcmp(destination.data() + 64 + to, source.data() + from, bytes) == 0);
++                for (std::size_t at = 0; at < 64 + to; ++at) Require(destination[at] == std::byte{0xee});
++                for (std::size_t at = 64 + to + bytes; at < destination.size(); ++at) Require(destination[at] == std::byte{0xee});
++                Require(InUnsynced(destination.data(), source.data() + from, bytes));
++                Require(std::memcmp(destination.data(), source.data() + from, bytes) == 0);
++            }
++        }
++    }
++    std::vector<std::byte> large(3 * 1024 * 1024 + 13);
++    std::vector<std::byte> copy(large.size());
++    Fill(large.data(), large.size(), 3);
++    Require(In(copy.data(), large.data(), large.size()));
++    Require(std::memcmp(copy.data(), large.data(), large.size()) == 0);
++}
++
++void RequireFails(const std::byte* source, std::size_t bytes) {
++    std::vector<std::byte> destination(bytes);
++    Require(!In(destination.data(), source, bytes));
++    Require(!InUnsynced(destination.data(), source, bytes));
++}
++
++void RequireUnreadable() {
++    auto* region = Map(4, PROT_READ | PROT_WRITE);
++    Fill(region, 4 * page, 11);
++    Require(mprotect(region + page, page, PROT_NONE) == 0);
++    Require(munmap(region + 3 * page, page) == 0);
++    for (const auto bytes : Sizes) RequireFails(region + page, bytes);
++    for (const std::size_t before : {1, 3, 4, 8, 16, 31, 32, 33, 4095}) {
++        for (const auto bytes : Sizes) {
++            RequireFails(region + page - before, before + bytes);
++            RequireFails(region + 3 * page - before, before + bytes);
++        }
++    }
++    std::vector<std::byte> destination(page);
++    Require(In(destination.data(), region, page));
++    Require(std::memcmp(destination.data(), region, page) == 0);
++    Require(In(destination.data(), region + 2 * page, page));
++    Require(std::memcmp(destination.data(), region + 2 * page, page) == 0);
++    for (const std::uintptr_t address : {std::uintptr_t{1}, ~std::uintptr_t{0xfff}, std::uintptr_t{0x0000800000000000}, std::uintptr_t{0x8000000000000000}}) {
++        std::uint64_t value = 0;
++        Require(!In(&value, reinterpret_cast<const void*>(address), sizeof(value)));
++    }
++    auto* readOnly = Map(1, PROT_READ);
++    Require(!In(readOnly, region, 8));
++    Require(!In(readOnly + page - 4, region, 64));
++    munmap(readOnly, page);
++    const int file = static_cast<int>(syscall(SYS_memfd_create, "guarded-copy", 0));
++    Require(file >= 0);
++    Require(ftruncate(file, static_cast<off_t>(page)) == 0);
++    void* mapped = mmap(nullptr, 2 * page, PROT_READ, MAP_SHARED, file, 0);
++    Require(mapped != MAP_FAILED);
++    auto* shared = static_cast<const std::byte*>(mapped);
++    Require(In(destination.data(), shared, page));
++    for (const auto bytes : Sizes) {
++        RequireFails(shared + page, bytes);
++        RequireFails(shared + page - 8, 8 + bytes);
++    }
++    munmap(mapped, 2 * page);
++    close(file);
++    munmap(region, 3 * page);
++}
++
++void RequireThreads() {
++    auto* region = Map(2, PROT_READ | PROT_WRITE);
++    Fill(region, page, 5);
++    Require(mprotect(region + page, page, PROT_NONE) == 0);
++    std::vector<std::thread> threads;
++    std::atomic<int> failures{0};
++    for (int index = 0; index < 8; ++index) {
++        threads.emplace_back([&, index] {
++            std::byte buffer[64];
++            for (int round = 0; round < 20000; ++round) {
++                const auto offset = static_cast<std::size_t>((round * 7 + index) % 64);
++                if (!GuestCopyIn_nid_no_patch(buffer, region + offset, sizeof(buffer)) || std::memcmp(buffer, region + offset, sizeof(buffer)) != 0) failures.fetch_add(1);
++                if (GuestCopyIn_nid_no_patch(buffer, region + page - 8 - offset % 8, sizeof(buffer))) failures.fetch_add(1);
++            }
++        });
++    }
++    for (auto& thread : threads) thread.join();
++    Require(failures.load() == 0);
++    munmap(region, 2 * page);
++}
++
++int RunChild(void (*body)()) {
++    std::fflush(nullptr);
++    const pid_t child = fork();
++    Require(child >= 0);
++    if (child == 0) {
++        body();
++        _exit(0);
++    }
++    int status = 0;
++    Require(waitpid(child, &status, 0) == child);
++    return status;
++}
++
++void KillOnCopySyscalls() {
++    sock_filter filter[] = {
++        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 2, 0),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 1, 0),
++        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
++        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
++    };
++    sock_fprog program{static_cast<unsigned short>(std::size(filter)), filter};
++    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) _exit(2);
++}
++
++void CopyUnderFilter() {
++    auto* region = Map(2, PROT_READ | PROT_WRITE);
++    Fill(region, page, 9);
++    Require(mprotect(region + page, page, PROT_NONE) == 0);
++    KillOnCopySyscalls();
++    std::byte buffer[256];
++    for (const std::size_t bytes : {std::size_t{4}, std::size_t{8}, std::size_t{100}, sizeof(buffer)}) {
++        Require(GuestCopyIn_nid_no_patch(buffer, region, bytes));
++        Require(GuestCopyInUnsynced_nid_no_patch(buffer, region + 64, bytes));
++        Require(!GuestCopyIn_nid_no_patch(buffer, region + page - 2, bytes));
++    }
++}
++
++void RequireNoCopySyscall() {
++    const int status = RunChild(CopyUnderFilter);
++    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++}
++
++void RequireCopySyscall() {
++    const int status = RunChild(CopyUnderFilter);
++    Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);
++}
++
++void APS5_VABI CountGuestSegv(int) {
++    guestCalls.fetch_add(1);
++}
++
++void APS5_VABI LeaveGuestSegv(int) {
++    _exit(42);
++}
++
++void APS5_VABI LeaveGuestException(int, void*) {
++    _exit(43);
++}
++
++void APS5_VABI CountGuestException(int, void*) {
++    guestCalls.fetch_add(1);
++}
++
++void SetGuestSegv(std::uintptr_t handler) {
++    GuestSigaction action{};
++    action.handler = handler;
++    Require(sigaction_nid_postfix(GuestSigsegv, &action, nullptr) == 0);
++}
++
++void RequireCopyFaultsStayInside() {
++    auto* region = Map(2, PROT_READ | PROT_WRITE);
++    Require(mprotect(region + page, page, PROT_NONE) == 0);
++    guestCalls.store(0);
++    for (const auto bytes : Sizes) RequireFails(region + page - 4, 4 + bytes);
++    Require(guestCalls.load() == 0);
++    munmap(region, 2 * page);
++}
++
++void Fault() {
++    *reinterpret_cast<volatile int*>(std::uintptr_t{16}) = 1;
++}
++
++void FaultWithGuestHandler() {
++    SetGuestSegv(reinterpret_cast<std::uintptr_t>(&LeaveGuestSegv));
++    RequireCopyFaultsStayInside();
++    Fault();
++}
++
++void FaultWithGuestDefault() {
++    SetGuestSegv(0);
++    RequireCopyFaultsStayInside();
++    Fault();
++}
++
++void FaultWithGuestIgnore() {
++    SetGuestSegv(1);
++    RequireCopyFaultsStayInside();
++    Fault();
++}
++
++void FaultWithException() {
++    Require(sceKernelInstallExceptionHandler(GuestSigsegv, reinterpret_cast<void*>(&LeaveGuestException)) == 0);
++    RequireCopyFaultsStayInside();
++    Fault();
++}
++
++void RequireGuestHandlers() {
++    SetGuestSegv(reinterpret_cast<std::uintptr_t>(&CountGuestSegv));
++    RequireCopyFaultsStayInside();
++    Require(raise_nid_postfix(GuestSigsegv) == 0);
++    Require(guestCalls.load() == 1);
++    SetGuestSegv(0);
++    RequireCopyFaultsStayInside();
++    SetGuestSegv(1);
++    RequireCopyFaultsStayInside();
++    int status = RunChild(FaultWithGuestHandler);
++    Require(WIFEXITED(status) && WEXITSTATUS(status) == 42);
++    status = RunChild(FaultWithGuestDefault);
++    Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
++    status = RunChild(FaultWithGuestIgnore);
++    Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
++    status = RunChild(FaultWithException);
++    Require(WIFEXITED(status) && WEXITSTATUS(status) == 43);
++    SetGuestSegv(0);
++    Require(sceKernelInstallExceptionHandler(GuestSigsegv, reinterpret_cast<void*>(&CountGuestException)) == 0);
++    RequireCopyFaultsStayInside();
++    Require(sceKernelRemoveExceptionHandler(GuestSigsegv) == 0);
++}
++
++}
++
++int main(int argc, char** argv) {
++    Require(argc == 2);
++    const std::string_view mode = argv[1];
++    Require(mode == "direct" || mode == "syscall");
++    const bool direct = mode == "direct";
++    page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++    Require(GuardedCopy::Ready() == direct);
++    RequireCopies();
++    RequireUnreadable();
++    RequireThreads();
++    if (direct) RequireNoCopySyscall();
++    else RequireCopySyscall();
++    RequireGuestHandlers();
++    RequireCopies();
++    RequireUnreadable();
++    std::puts("guarded copy tests passed");
++}
+diff --git a/core/libs/prx/libc/tests/GuestHostWriteFilter.cpp b/core/libs/prx/libc/tests/GuestHostWriteFilter.cpp
+new file mode 100644
+index 0000000..5dc0f47
+--- /dev/null
++++ b/core/libs/prx/libc/tests/GuestHostWriteFilter.cpp
+@@ -0,0 +1,312 @@
++#include "prx/libc/include/GuestArena.hpp"
++#include "prx/libkernel/include/Api.hpp"
++#include "SceTypes.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++
++#if !defined(ANYPS5_KYTY)
++#error "guest_host_write_filter_tests checks the host write filter of the kyty backend"
++#endif
++
++namespace {
++
++constexpr int SigUsr1 = 30;
++constexpr int GuestSigBlock = 1;
++constexpr std::uintptr_t Page = 0x1000;
++constexpr std::uintptr_t Gib = std::uintptr_t{1} << 30;
++constexpr std::uintptr_t Base = 0x0000000400000000ull + GuestArena::GuestAddressOffset;
++constexpr std::uintptr_t TableEnd = (std::uintptr_t{1} << 44) + GuestArena::GuestAddressOffset;
++constexpr int StressRaises = 20000;
++
++void Check(bool value, int line) {
++    if (value) return;
++    std::fprintf(stderr, "host write filter check failed at line %d\n", line);
++    std::fflush(stderr);
++    std::_Exit(1);
++}
++#define Require(value) Check((value), __LINE__)
++
++std::atomic<int> prepared{0};
++std::atomic<std::uintptr_t> preparedAddress{0};
++std::atomic<std::size_t> preparedBytes{0};
++std::atomic<int> filtered{0};
++std::atomic<std::uintptr_t> filteredAddress{0};
++std::atomic<std::size_t> filteredBytes{0};
++std::atomic<bool> filterAnswer{false};
++std::atomic<int> reentries{0};
++thread_local bool holdingMappedRanges = false;
++thread_local bool holdingRegionLock = false;
++thread_local bool onMapper = false;
++std::atomic<bool> holdInPreparer{false};
++std::atomic<bool> holdReady{false};
++std::atomic<bool> handled{false};
++std::atomic<bool> stop{false};
++
++bool Prepare(std::uintptr_t address, std::size_t bytes) {
++    prepared.fetch_add(1);
++    preparedAddress.store(address);
++    preparedBytes.store(bytes);
++    if (holdingMappedRanges || holdingRegionLock) reentries.fetch_add(1);
++    if (onMapper && holdInPreparer.load()) {
++        holdingRegionLock = true;
++        holdReady.store(true);
++        while (!handled.load() && !stop.load()) std::this_thread::yield();
++        holdReady.store(false);
++        holdingRegionLock = false;
++    }
++    return true;
++}
++
++bool Filter(std::uintptr_t address, std::size_t bytes) {
++    filtered.fetch_add(1);
++    filteredAddress.store(address);
++    filteredBytes.store(bytes);
++    if (holdingRegionLock) reentries.fetch_add(1);
++    return filterAnswer.load();
++}
++
++bool Write(std::uintptr_t address, std::size_t bytes) {
++    const int before = prepared.load();
++    {
++        const GuestArena::HostWrite write(reinterpret_cast<void*>(address), bytes);
++        Require(write.Open());
++    }
++    const bool reached = prepared.load() != before;
++    if (reached) Require(preparedAddress.load() == address && preparedBytes.load() == bytes);
++    return reached;
++}
++
++void Note(std::uintptr_t address, std::size_t bytes, bool writable) {
++    GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, writable);
++}
++
++bool Protected(std::uintptr_t address, std::size_t bytes) {
++    return GuestArena::GuestArenaMayBeHostProtected_nid_no_patch(address, bytes);
++}
++
++enum class Mode : int { Hold, Spin, HostWriteHold };
++
++std::atomic<int> mode{static_cast<int>(Mode::Spin)};
++std::atomic<std::uintptr_t> guardedAddress{0};
++std::atomic<std::uint64_t> spinIterations{0};
++std::atomic<int> deliveries{0};
++std::atomic<int> maskFailures{0};
++std::atomic<bool> noteOwnMask{false};
++std::atomic<std::uintptr_t> maskAddress{0};
++
++void APS5_VABI Handler(int, void*) {
++    GuestSignalSet old{};
++    if (noteOwnMask.load()) Note(reinterpret_cast<std::uintptr_t>(&old), sizeof(old), false);
++    maskAddress.store(reinterpret_cast<std::uintptr_t>(&old));
++    if (_sigprocmask_nid_postfix(GuestSigBlock, nullptr, &old) != 0) maskFailures.fetch_add(1);
++    handled.store(true);
++    deliveries.fetch_add(1);
++}
++
++void* APS5_VABI MapperThread(void*) {
++    onMapper = true;
++    while (!stop.load()) {
++        if (static_cast<Mode>(mode.load()) == Mode::HostWriteHold) {
++            holdInPreparer.store(true);
++            {
++                const GuestArena::HostWrite write(reinterpret_cast<void*>(guardedAddress.load()), 8);
++            }
++            holdInPreparer.store(false);
++            spinIterations.fetch_add(1);
++            continue;
++        }
++        holdingMappedRanges = true;
++        if (static_cast<Mode>(mode.load()) == Mode::Hold) {
++            holdReady.store(true);
++            while (!handled.load() && !stop.load()) std::this_thread::yield();
++            holdReady.store(false);
++        } else {
++            volatile std::uint64_t spin = 0;
++            for (std::uint64_t i = 0; i < 2000; ++i) spin = spin + i;
++            spinIterations.fetch_add(1);
++        }
++        holdingMappedRanges = false;
++        volatile std::uint64_t spin = 0;
++        for (std::uint64_t i = 0; i < 200; ++i) spin = spin + i;
++    }
++    return nullptr;
++}
++
++void RaiseAndWait(Pthread thread) {
++    const int expected = deliveries.load() + 1;
++    Require(sceKernelRaiseException(thread, SigUsr1) == 0);
++    while (deliveries.load() < expected) std::this_thread::yield();
++}
++
++void RaiseWhileHolding(Pthread thread, Mode hold = Mode::Hold) {
++    holdReady.store(false);
++    handled.store(false);
++    mode.store(static_cast<int>(hold));
++    while (!holdReady.load()) std::this_thread::yield();
++    RaiseAndWait(thread);
++    mode.store(static_cast<int>(Mode::Spin));
++    const auto seen = spinIterations.load();
++    while (spinIterations.load() == seen) std::this_thread::yield();
++}
++
++void RequireMapperSignals(Pthread thread, bool watched) {
++    reentries.store(0);
++    RaiseWhileHolding(thread);
++    Require(reentries.load() == (watched ? 1 : 0));
++    if (watched) return;
++    prepared.store(0);
++    for (int raise = 0; raise < StressRaises; ++raise) RaiseAndWait(thread);
++    Require(reentries.load() == 0);
++    Require(prepared.load() == 0);
++    Require(maskFailures.load() == 0);
++}
++
++void RequireSignalInsidePreparation(Pthread thread, std::uintptr_t watched) {
++    reentries.store(0);
++    guardedAddress.store(watched);
++    const int before = prepared.load();
++    RaiseWhileHolding(thread, Mode::HostWriteHold);
++    Require(reentries.load() == 0);
++    Require(prepared.load() > before);
++    Require(maskFailures.load() == 0);
++}
++
++void RequireUnfilteredGuard() {
++    prepared.store(0);
++    Require(Write(Base + 40, 100));
++    Require(Write(Base + 7 * Page, 8));
++    Require(!Write(Base, 0));
++    Require(prepared.load() == 2);
++    Require(Protected(Base, 1));
++}
++
++void RequireWatchFilter() {
++    GuestArena::GuestArenaSetHostWriteFilter_nid_no_patch(&Filter);
++    filtered.store(0);
++    prepared.store(0);
++    filterAnswer.store(false);
++    Require(!Write(Base + 40, 100));
++    Require(filtered.load() == 1 && filteredAddress.load() == Base + 40 && filteredBytes.load() == 100);
++    Require(!Protected(Base + 40, 100));
++    filterAnswer.store(true);
++    Require(Write(Base + 3 * Page + 5, 9));
++    Require(filteredAddress.load() == Base + 3 * Page + 5 && filteredBytes.load() == 9);
++    Require(Protected(Base, 1));
++    filterAnswer.store(false);
++    Require(prepared.load() == 1);
++}
++
++void RequireProtectionTable() {
++    const int filterCalls = filtered.load();
++    filterAnswer.store(true);
++    const std::uintptr_t protectedPage = Base + 16 * Page;
++    Note(protectedPage, Page, false);
++    Require(Write(protectedPage, 8));
++    Require(Write(protectedPage + Page - 1, 1));
++    Require(!Write(protectedPage + Page, 8));
++    Require(!Write(protectedPage - 8, 8));
++    Require(Write(protectedPage - 8, 9));
++    Require(Write(protectedPage + Page - 1, 2));
++    Require(Write(Base, 64 * Page));
++    Require(!Write(Base + 17 * Page, 63 * Page));
++    Require(filtered.load() == filterCalls);
++    Note(protectedPage, Page, true);
++    Require(!Write(protectedPage, 8));
++    Require(!Protected(protectedPage, Page));
++
++    const std::uintptr_t boundary = Base + 3 * Gib;
++    const std::uintptr_t first = boundary - 3 * Page + 100;
++    const std::uintptr_t last = boundary + 70 * Page - 100;
++    Note(first, last - first, false);
++    for (std::uintptr_t page = boundary - 3 * Page; page < boundary + 70 * Page; page += Page) Require(Protected(page, 1));
++    Require(!Protected(boundary - 4 * Page, Page));
++    Require(!Protected(boundary + 70 * Page, Page));
++    Require(Protected(boundary - 4 * Page, Page + 1));
++    Require(Protected(Base, 4 * Gib));
++    Note(boundary - 3 * Page, 73 * Page, true);
++    Require(!Protected(Base, 4 * Gib));
++    Note(boundary + 64 * Page, Page, true);
++    Require(!Protected(boundary - 4 * Page, 80 * Page));
++
++    Note(Base + 9 * Gib + 5 * Page, 1, false);
++    Require(!Protected(Base + 9 * Gib, 5 * Page));
++    Require(Protected(Base + 9 * Gib, 5 * Page + 1));
++    Require(Protected(Base, 10 * Gib));
++    Note(Base + 9 * Gib, Gib, true);
++    Require(!Protected(Base, 10 * Gib));
++
++    Require(!Protected(TableEnd, Page));
++    Require(!Protected(TableEnd - Page, 2 * Page));
++}
++
++void RequireProtectionBeyondTable() {
++    Note(TableEnd + 2 * Gib, Page, false);
++    Require(Protected(TableEnd, Page));
++    Require(Protected(TableEnd - Page, 2 * Page));
++    Require(!Protected(Base, Page));
++}
++
++}
++
++int main() {
++    std::atomic<bool> done{false};
++    std::thread watchdog([&done] {
++        for (int i = 0; i < 120000 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        if (done.load()) return;
++        std::fprintf(stderr, "host write filter test froze (deliveries %d, reentries %d)\n", deliveries.load(), reentries.load());
++        std::fflush(stderr);
++        std::_Exit(2);
++    });
++    GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&Prepare);
++    RequireUnfilteredGuard();
++    RequireWatchFilter();
++
++    Require(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0);
++    Pthread mapper = nullptr;
++    Require(scePthreadCreate(&mapper, nullptr, MapperThread, nullptr, "map memory") == 0);
++
++    filterAnswer.store(true);
++    RequireMapperSignals(mapper, true);
++    Require(filteredAddress.load() == maskAddress.load() && filteredBytes.load() == sizeof(GuestSignalSet));
++    RequireSignalInsidePreparation(mapper, Base + 40);
++    filterAnswer.store(false);
++    RequireMapperSignals(mapper, false);
++
++    RequireProtectionTable();
++    filterAnswer.store(true);
++    RequireMapperSignals(mapper, false);
++    noteOwnMask.store(true);
++    RequireMapperSignals(mapper, true);
++    Require(Protected(maskAddress.load(), sizeof(GuestSignalSet)));
++    const auto sameRegion = (maskAddress.load() & ~(Page - 1)) - 64 * Page;
++    Note(sameRegion, 8, false);
++    RequireSignalInsidePreparation(mapper, sameRegion);
++    Note(sameRegion, 8, true);
++    noteOwnMask.store(false);
++    Note(maskAddress.load(), sizeof(GuestSignalSet), true);
++    RequireMapperSignals(mapper, false);
++    void* released = GuestArena::GuestArenaAllocate_nid_postfix(4 * Page, Page);
++    Require(released != nullptr);
++    const auto releasedAddress = reinterpret_cast<std::uintptr_t>(released);
++    Note(releasedAddress + Page, 2 * Page, false);
++    Require(Protected(releasedAddress, 4 * Page));
++    GuestArena::GuestArenaRelease_nid_postfix(released, 4 * Page);
++    Require(!Protected(releasedAddress, 4 * Page));
++
++    stop.store(true);
++    Require(scePthreadJoin(mapper, nullptr) == 0);
++    Require(sceKernelRemoveExceptionHandler(SigUsr1) == 0);
++    RequireProtectionBeyondTable();
++    GuestArena::GuestArenaSetHostWriteFilter_nid_no_patch(nullptr);
++    GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
++    std::printf("host write filter: %d guest signals delivered, mask copied out at %#llx\n", deliveries.load(), static_cast<unsigned long long>(maskAddress.load()));
++    done.store(true);
++    watchdog.join();
++    return 0;
++}
+diff --git a/core/libs/prx/libc/tests/GuestReadTrap.cpp b/core/libs/prx/libc/tests/GuestReadTrap.cpp
+new file mode 100644
+index 0000000..ddc8607
+--- /dev/null
++++ b/core/libs/prx/libc/tests/GuestReadTrap.cpp
+@@ -0,0 +1,508 @@
++#include "prx/libc/include/Api.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/GuestArena.hpp"
++#include "prx/libc/include/GuestWriteWatch.hpp"
++
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <random>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr std::size_t Page = 4096;
++constexpr std::size_t Pages = 16;
++
++void Check(bool value, int line) {
++    if (value) return;
++    std::fprintf(stderr, "read trap check failed at line %d\n", line);
++    std::fflush(stderr);
++    std::_Exit(1);
++}
++#define Require(value) Check((value), __LINE__)
++
++struct Gpu {
++    std::mutex mutex;
++    std::condition_variable done;
++    bool finished = true;
++    std::atomic<int> resolutions{0};
++    std::atomic<std::uintptr_t> lastBegin{0};
++    std::atomic<std::uintptr_t> lastEnd{0};
++};
++
++Gpu gpu;
++thread_local bool bypassThread = false;
++std::byte* guest = nullptr;
++std::byte* alias = nullptr;
++
++void Resolve(std::uintptr_t begin, std::uintptr_t end) {
++    gpu.resolutions.fetch_add(1, std::memory_order_relaxed);
++    gpu.lastBegin.store(begin, std::memory_order_relaxed);
++    gpu.lastEnd.store(end, std::memory_order_relaxed);
++    std::unique_lock lock(gpu.mutex);
++    gpu.done.wait(lock, [] { return gpu.finished; });
++}
++
++bool Bypass() {
++    return bypassThread;
++}
++
++void StartWork() {
++    const std::lock_guard lock(gpu.mutex);
++    gpu.finished = false;
++}
++
++void FinishWork() {
++    {
++        const std::lock_guard lock(gpu.mutex);
++        gpu.finished = true;
++    }
++    gpu.done.notify_all();
++}
++
++std::uint32_t& GuestWord(std::size_t pageIndex, std::size_t word) {
++    return *reinterpret_cast<std::uint32_t*>(guest + pageIndex * Page + word * sizeof(std::uint32_t));
++}
++
++std::uint32_t& GpuWord(std::size_t pageIndex, std::size_t word) {
++    return *reinterpret_cast<std::uint32_t*>(alias + pageIndex * Page + word * sizeof(std::uint32_t));
++}
++
++std::uint32_t ReadWord(std::size_t pageIndex, std::size_t word) {
++    return reinterpret_cast<volatile std::uint32_t*>(guest + pageIndex * Page)[word];
++}
++
++std::uintptr_t Address(std::size_t pageIndex) {
++    return reinterpret_cast<std::uintptr_t>(guest + pageIndex * Page);
++}
++
++GuestWriteWatch::ReadTrapCounts Counts() {
++    GuestWriteWatch::ReadTrapCounts counts{};
++    GuestWriteWatch::GuestWriteWatchReadTrapCounts_nid_postfix(&counts);
++    return counts;
++}
++
++bool Trap(std::size_t pageIndex, std::size_t pages = 1, std::size_t offset = 0, std::size_t bytes = 0) {
++    const auto begin = Address(pageIndex) + offset;
++    return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(begin, bytes != 0 ? bytes : pages * Page - offset);
++}
++
++void Release(std::size_t pageIndex, std::size_t pages = 1, std::size_t offset = 0, std::size_t bytes = 0) {
++    const auto begin = Address(pageIndex) + offset;
++    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(begin, bytes != 0 ? bytes : pages * Page - offset);
++}
++
++double Milliseconds(std::chrono::steady_clock::time_point since) {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
++}
++
++std::thread LandLater(std::size_t pageIndex, std::size_t word, std::uint32_t value, std::chrono::microseconds delay) {
++    return std::thread([=] {
++        std::this_thread::sleep_for(delay);
++        GpuWord(pageIndex, word) = value;
++        FinishWork();
++    });
++}
++
++void RequireTrappedReadWaits() {
++    GuestWord(0, 0) = 1;
++    const auto before = Counts();
++    StartWork();
++    Require(Trap(0));
++    auto landing = LandLater(0, 0, 2, std::chrono::milliseconds(40));
++    const auto start = std::chrono::steady_clock::now();
++    const auto value = ReadWord(0, 0);
++    const auto waited = Milliseconds(start);
++    landing.join();
++    Require(value == 2);
++    Require(waited >= 30.0);
++    const auto after = Counts();
++    Require(after.faults == before.faults + 1);
++    Require(gpu.lastBegin.load() == Address(0) && gpu.lastEnd.load() == Address(0) + Page);
++    Release(0);
++    Require(Counts().holds == 0);
++    Require(ReadWord(0, 0) == 2);
++}
++
++void RequireReleaseWithoutFault() {
++    GuestWord(1, 3) = 10;
++    StartWork();
++    Require(Trap(1, 1, 12, 4));
++    auto landing = LandLater(1, 3, 11, std::chrono::milliseconds(5));
++    landing.join();
++    const auto before = Counts();
++    Release(1, 1, 12, 4);
++    Require(ReadWord(1, 3) == 11);
++    Require(Counts().faults == before.faults);
++}
++
++void RequireWriteWaits() {
++    GuestWord(2, 0) = 1;
++    GuestWord(2, 1) = 1;
++    StartWork();
++    Require(Trap(2, 1, 0, 4));
++    auto landing = LandLater(2, 0, 5, std::chrono::milliseconds(20));
++    reinterpret_cast<volatile std::uint32_t*>(guest + 2 * Page)[1] = 7;
++    landing.join();
++    Require(ReadWord(2, 0) == 5);
++    Require(ReadWord(2, 1) == 7);
++    Release(2, 1, 0, 4);
++}
++
++void RequireBypass() {
++    GuestWord(3, 0) = 20;
++    StartWork();
++    Require(Trap(3));
++    const auto before = Counts();
++    std::uint32_t seen = 0;
++    double waited = 0;
++    std::thread([&] {
++        bypassThread = true;
++        const auto start = std::chrono::steady_clock::now();
++        seen = ReadWord(3, 0);
++        waited = Milliseconds(start);
++    }).join();
++    Require(seen == 20);
++    Require(waited < 20.0);
++    Require(Counts().bypassOpens == before.bypassOpens + 1);
++    Require(Counts().faults == before.faults);
++    FinishWork();
++    Release(3);
++}
++
++void RequireCountedHolds() {
++    GuestWord(4, 0) = 30;
++    StartWork();
++    Require(Trap(4));
++    Require(Trap(4));
++    Release(4);
++    auto landing = LandLater(4, 0, 31, std::chrono::milliseconds(20));
++    Require(ReadWord(4, 0) == 31);
++    landing.join();
++    StartWork();
++    Require(Trap(4));
++    auto second = LandLater(4, 0, 32, std::chrono::milliseconds(20));
++    Require(ReadWord(4, 0) == 32);
++    second.join();
++    Release(4);
++    Release(4);
++    Require(Counts().holds == 0);
++    StartWork();
++    Require(Trap(4));
++    Release(4);
++    const auto before = Counts();
++    Require(ReadWord(4, 0) == 32);
++    Require(Counts().faults == before.faults);
++    FinishWork();
++}
++
++void RequireLogicalProtection() {
++    StartWork();
++    Require(Trap(5, 2));
++    std::uintptr_t runEnd = 0;
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(5), Address(8), &runEnd) == (PROT_READ | PROT_WRITE));
++    Require(runEnd == Address(7));
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(7), Address(8), &runEnd) == -1);
++    Require(GuestWriteWatch::GuestWriteWatchReadTrapsHeld_nid_postfix());
++    FinishWork();
++    Release(5, 2);
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(5), Address(8), &runEnd) == (PROT_READ | PROT_WRITE));
++    const auto asleep = Counts();
++    Require(ReadWord(5, 0) == ReadWord(5, 0));
++    Require(Counts().faults == asleep.faults && Counts().dormantOpens == asleep.dormantOpens + 1);
++    for (int sweep = 0; sweep < 4; ++sweep) GuestWriteWatch::GuestWriteWatchSweepReadTraps_nid_postfix();
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(5), Address(8), &runEnd) == -1);
++    Require(!GuestWriteWatch::GuestWriteWatchReadTrapsHeld_nid_postfix());
++}
++
++void RequireThreads() {
++    constexpr std::size_t Readers = 8;
++    std::mt19937 random(7);
++    for (std::uint32_t round = 0; round < 200; ++round) {
++        for (std::size_t index = 0; index < Readers; ++index) GuestWord(8 + index, index) = 0xdead0000u + round;
++        StartWork();
++        const bool whole = round % 2 == 0;
++        if (whole) {
++            Require(Trap(8, Readers));
++        } else {
++            for (std::size_t index = 0; index < Readers; ++index) Require(Trap(8 + index, 1, index * 4, 4));
++        }
++        std::atomic<int> wrong{0};
++        std::vector<std::thread> readers;
++        for (std::size_t index = 0; index < Readers; ++index) {
++            readers.emplace_back([&, index] {
++                for (int repeat = 0; repeat < 50; ++repeat) {
++                    if (ReadWord(8 + index, index) != 0xbeef0000u + round) wrong.fetch_add(1);
++                }
++            });
++        }
++        const auto delay = std::chrono::microseconds(random() % 2000);
++        std::this_thread::sleep_for(delay);
++        for (std::size_t index = 0; index < Readers; ++index) GpuWord(8 + index, index) = 0xbeef0000u + round;
++        FinishWork();
++        for (auto& reader : readers) reader.join();
++        Require(wrong.load() == 0);
++        if (whole) {
++            Release(8, Readers);
++        } else {
++            for (std::size_t index = 0; index < Readers; ++index) Release(8 + index, 1, index * 4, 4);
++        }
++    }
++    Require(Counts().holds == 0);
++}
++
++void RequireSystemCalls() {
++    int pipeFds[2];
++    Require(pipe(pipeFds) == 0);
++    const char message[] = "kernel write into a trapped page";
++
++    GuestWord(6, 0) = 40;
++    StartWork();
++    Require(Trap(6));
++    Require(write(pipeFds[1], message, sizeof(message)) == static_cast<ssize_t>(sizeof(message)));
++    errno = 0;
++    Require(read(pipeFds[0], guest + 6 * Page + 64, sizeof(message)) == -1 && errno == EFAULT);
++    auto landing = LandLater(6, 0, 41, std::chrono::milliseconds(20));
++    {
++        const GuestArena::HostWrite destination(guest + 6 * Page + 64, sizeof(message));
++        Require(destination.Open());
++        Require(read(pipeFds[0], guest + 6 * Page + 64, sizeof(message)) == static_cast<ssize_t>(sizeof(message)));
++    }
++    landing.join();
++    Require(std::memcmp(guest + 6 * Page + 64, message, sizeof(message)) == 0);
++    Require(ReadWord(6, 0) == 41);
++    Release(6);
++
++    StartWork();
++    Require(Trap(6));
++    errno = 0;
++    Require(write(pipeFds[1], guest + 6 * Page + 64, sizeof(message)) == -1 && errno == EFAULT);
++    auto second = LandLater(6, 0, 42, std::chrono::milliseconds(20));
++    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(guest + 6 * Page + 64, sizeof(message));
++    Require(write(pipeFds[1], guest + 6 * Page + 64, sizeof(message)) == static_cast<ssize_t>(sizeof(message)));
++    second.join();
++    char echoed[sizeof(message)]{};
++    Require(read(pipeFds[0], echoed, sizeof(echoed)) == static_cast<ssize_t>(sizeof(echoed)));
++    Require(std::memcmp(echoed, message, sizeof(message)) == 0);
++    Release(6);
++
++    std::uint32_t copied = 0;
++    StartWork();
++    Require(Trap(6));
++    auto third = LandLater(6, 0, 43, std::chrono::milliseconds(20));
++    Require(GuestCopyIn_nid_no_patch(&copied, guest + 6 * Page, sizeof(copied)));
++    third.join();
++    Require(copied == 43);
++    Release(6);
++
++    StartWork();
++    Require(Trap(6));
++    auto fourth = LandLater(6, 0, 44, std::chrono::milliseconds(20));
++    Require(GuestCopyInUnsynced_nid_no_patch(&copied, guest + 6 * Page, sizeof(copied)));
++    fourth.join();
++    Require(copied == 44);
++    Release(6);
++
++    const std::uint32_t stored = 45;
++    StartWork();
++    Require(Trap(6, 1, 0, 4));
++    auto fifth = LandLater(6, 0, 46, std::chrono::milliseconds(20));
++    Require(GuestCopyOut_nid_no_patch(guest + 6 * Page + 8, &stored, sizeof(stored)));
++    fifth.join();
++    Require(ReadWord(6, 2) == 45);
++    Require(ReadWord(6, 0) == 46);
++    Release(6, 1, 0, 4);
++
++    GuestWord(6, 0) = 47;
++    StartWork();
++    Require(Trap(6));
++    const auto protectFrom = Counts();
++    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(guest + 6 * Page, Page, PROT_READ) == 0);
++    Require(ReadWord(6, 0) == 47);
++    Require(Counts().faults == protectFrom.faults);
++    Require(Counts().settleOpens == protectFrom.settleOpens + 1);
++    std::uintptr_t protectedEnd = 0;
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(6), Address(7), &protectedEnd) == PROT_READ);
++    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(guest + 6 * Page, Page, PROT_READ | PROT_WRITE) == 0);
++    FinishWork();
++    Release(6);
++
++    StartWork();
++    Require(Trap(6));
++    auto sixth = LandLater(6, 0, 48, std::chrono::milliseconds(20));
++    GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(guest + 6 * Page, Page);
++    Require(ReadWord(6, 0) == 48);
++    sixth.join();
++    Release(6);
++
++    close(pipeFds[0]);
++    close(pipeFds[1]);
++    Require(Counts().holds == 0);
++}
++
++void RequireRefusals() {
++    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(guest + 15 * Page, Page, PROT_NONE) == 0);
++    Require(!Trap(15));
++    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(guest + 15 * Page, Page, PROT_READ | PROT_WRITE) == 0);
++    std::vector<std::byte> outside(2 * Page);
++    const auto unaligned = (reinterpret_cast<std::uintptr_t>(outside.data()) + Page - 1) & ~(Page - 1);
++    Require(!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(unaligned, 64));
++}
++
++void RequireWriteTraps() {
++    GuestWord(13, 0) = 70;
++    GuestWord(13, 1) = 71;
++    StartWork();
++    Require(GuestWriteWatch::GuestWriteWatchTrapWrites_nid_postfix(Address(13), 8));
++    const auto before = Counts();
++    Require(ReadWord(13, 0) == 70);
++    Require(ReadWord(13, 1) == 71);
++    Require(Counts().faults == before.faults);
++    std::uintptr_t runEnd = 0;
++    Require(GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(Address(13), Address(14), &runEnd) == (PROT_READ | PROT_WRITE));
++    auto landing = LandLater(13, 0, 72, std::chrono::milliseconds(20));
++    const auto start = std::chrono::steady_clock::now();
++    reinterpret_cast<volatile std::uint32_t*>(guest + 13 * Page)[1] = 73;
++    Require(Milliseconds(start) >= 10.0);
++    landing.join();
++    Require(Counts().faults == before.faults + 1);
++    Require(ReadWord(13, 0) == 72);
++    Require(ReadWord(13, 1) == 73);
++    GuestWriteWatch::GuestWriteWatchReleaseWrites_nid_postfix(Address(13), 8);
++
++    StartWork();
++    Require(GuestWriteWatch::GuestWriteWatchTrapWrites_nid_postfix(Address(13), 8));
++    Require(Trap(13, 1, 64, 64));
++    const auto both = Counts();
++    std::uint32_t seen = 0;
++    auto reader = std::thread([&] { seen = ReadWord(13, 0); });
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    GpuWord(13, 0) = 74;
++    FinishWork();
++    reader.join();
++    Require(seen == 74);
++    Require(Counts().faults == both.faults + 1);
++    Release(13, 1, 64, 64);
++    StartWork();
++    Require(GuestWriteWatch::GuestWriteWatchTrapWrites_nid_postfix(Address(13), 8));
++    Require(Trap(13, 1, 64, 64));
++    Release(13, 1, 64, 64);
++    const auto readable = Counts();
++    Require(ReadWord(13, 0) == 74);
++    Require(Counts().faults == readable.faults);
++    auto last = LandLater(13, 0, 75, std::chrono::milliseconds(20));
++    reinterpret_cast<volatile std::uint32_t*>(guest + 13 * Page)[3] = 76;
++    last.join();
++    Require(ReadWord(13, 0) == 75 && ReadWord(13, 3) == 76);
++    GuestWriteWatch::GuestWriteWatchReleaseWrites_nid_postfix(Address(13), 8);
++    GuestWriteWatch::GuestWriteWatchReleaseWrites_nid_postfix(Address(13), 8);
++    Require(Counts().holds == 0);
++}
++
++void RequireDormantHolds() {
++    GuestWord(12, 0) = 80;
++    const auto start = Counts();
++    StartWork();
++    Require(Trap(12, 1));
++    FinishWork();
++    Release(12, 1);
++    const auto before = Counts();
++    Require(before.dormant == start.dormant + 1);
++    StartWork();
++    Require(Trap(12, 1));
++    Require(Counts().revived == before.revived + 1);
++    auto landing = LandLater(12, 0, 81, std::chrono::milliseconds(20));
++    Require(ReadWord(12, 0) == 81);
++    landing.join();
++    Require(Counts().faults == before.faults + 1);
++    Release(12, 1);
++    StartWork();
++    Require(Trap(12, 1));
++    FinishWork();
++    Release(12, 1);
++    const auto opened = Counts();
++    Require(ReadWord(12, 0) == 81);
++    Require(Counts().faults == opened.faults && Counts().dormantOpens == opened.dormantOpens + 1);
++    StartWork();
++    Require(Trap(12, 1));
++    Require(Counts().revived == opened.revived);
++    auto again = LandLater(12, 0, 82, std::chrono::milliseconds(20));
++    Require(ReadWord(12, 0) == 82);
++    again.join();
++    Release(12, 1);
++    std::vector<std::byte> buffer(16);
++    StartWork();
++    Require(Trap(12, 1));
++    FinishWork();
++    Release(12, 1);
++    Require(GuestCopyIn_nid_no_patch(buffer.data(), guest + 12 * Page, buffer.size()));
++    StartWork();
++    Require(Trap(12, 1));
++    Require(GuestWriteWatch::GuestWriteWatchOpenIdleReads_nid_postfix(guest + 12 * Page, Page) < 0);
++    FinishWork();
++    Release(12, 1);
++    const auto idle = Counts();
++    Require(GuestWriteWatch::GuestWriteWatchOpenIdleReads_nid_postfix(guest + 12 * Page, Page) == 1);
++    Require(GuestWriteWatch::GuestWriteWatchOpenIdleReads_nid_postfix(guest + 12 * Page, Page) == 0);
++    Require(ReadWord(12, 0) == 82 && Counts().faults == idle.faults);
++    for (int sweep = 0; sweep < 4; ++sweep) GuestWriteWatch::GuestWriteWatchSweepReadTraps_nid_postfix();
++    Require(Counts().dormant == 0);
++}
++
++void RequireUnregister() {
++    GuestWord(14, 0) = 60;
++    StartWork();
++    Require(Trap(14));
++    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(guest + 14 * Page, Page);
++    const auto before = Counts();
++    Require(ReadWord(14, 0) == 60);
++    Require(Counts().faults == before.faults);
++    FinishWork();
++    Release(14);
++    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(guest + 14 * Page, Page);
++}
++
++}
++
++int main() {
++    const int file = static_cast<int>(syscall(SYS_memfd_create, "read-trap", 0));
++    Require(file >= 0);
++    Require(ftruncate(file, static_cast<off_t>(Pages * Page)) == 0);
++    void* guestView = mmap(nullptr, Pages * Page, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
++    void* gpuView = mmap(nullptr, Pages * Page, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
++    Require(guestView != MAP_FAILED && gpuView != MAP_FAILED);
++    guest = static_cast<std::byte*>(guestView);
++    alias = static_cast<std::byte*>(gpuView);
++    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(guest, Pages * Page);
++    Require(!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(Address(0), Page));
++    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve));
++    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&Bypass);
++    RequireTrappedReadWaits();
++    RequireReleaseWithoutFault();
++    RequireWriteWaits();
++    RequireBypass();
++    RequireCountedHolds();
++    RequireLogicalProtection();
++    RequireThreads();
++    RequireSystemCalls();
++    RequireRefusals();
++    RequireWriteTraps();
++    RequireDormantHolds();
++    RequireUnregister();
++    const auto counts = Counts();
++    Require(counts.forcedOpens == 0);
++    std::printf("read traps: %llu set, %llu faults waited, %llu resolutions, %llu opened under the bypass, %llu retries, %llu settles\n", static_cast<unsigned long long>(counts.trapped), static_cast<unsigned long long>(counts.faults), static_cast<unsigned long long>(counts.resolved), static_cast<unsigned long long>(counts.bypassOpens), static_cast<unsigned long long>(counts.retries), static_cast<unsigned long long>(counts.settles));
++    return 0;
++}
+diff --git a/core/libs/prx/libc/tests/HostPrintSingleWrite.cpp b/core/libs/prx/libc/tests/HostPrintSingleWrite.cpp
+new file mode 100644
+index 0000000..63b340f
+--- /dev/null
++++ b/core/libs/prx/libc/tests/HostPrintSingleWrite.cpp
+@@ -0,0 +1,251 @@
++#include <cstdarg>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#include <process.h>
++#include <windows.h>
++
++extern "C" std::FILE* HostStandardErrorFile_nid_no_patch();
++#else
++#include <unistd.h>
++#endif
++
++namespace {
++
++std::FILE* Stream() {
++#ifdef _WIN32
++    return HostStandardErrorFile_nid_no_patch();
++#else
++    return stderr;
++#endif
++}
++
++void Require(bool value, const std::string& what) {
++    if (value) return;
++    std::printf("host print single write test failed: %s\n", what.c_str());
++    std::fflush(stdout);
++    std::_Exit(1);
++}
++
++class CapturedStandardError {
++public:
++    CapturedStandardError() {
++        std::fflush(Stream());
++#ifdef _WIN32
++        const std::string name = "\\\\.\\pipe\\anyps5-host-print-" + std::to_string(_getpid()) + "-" + std::to_string(++serial);
++        server = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 1u << 20u, 1u << 20u, 0, nullptr);
++        Require(server != INVALID_HANDLE_VALUE, "cannot create the message pipe");
++        const HANDLE client = CreateFileA(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
++        Require(client != INVALID_HANDLE_VALUE, "cannot open the message pipe");
++        Require(ConnectNamedPipe(server, nullptr) != 0 || GetLastError() == ERROR_PIPE_CONNECTED, "cannot connect the message pipe");
++        const int descriptor = _open_osfhandle(reinterpret_cast<std::intptr_t>(client), _O_WRONLY | _O_BINARY);
++        Require(descriptor >= 0, "cannot wrap the message pipe");
++        saved = _dup(2);
++        Require(saved >= 0 && _dup2(descriptor, 2) == 0, "cannot divert stderr");
++        _close(descriptor);
++#else
++        int ends[2];
++        Require(pipe(ends) == 0, "cannot create the pipe");
++        source = ends[0];
++        saved = dup(2);
++        Require(saved >= 0 && dup2(ends[1], 2) == 2, "cannot divert stderr");
++        close(ends[1]);
++#endif
++        reader = std::thread([this] { collect(); });
++    }
++
++    std::vector<std::string> Finish() {
++        std::fflush(Stream());
++#ifdef _WIN32
++        Require(_dup2(saved, 2) == 0, "cannot restore stderr");
++        _close(saved);
++#else
++        Require(dup2(saved, 2) == 2, "cannot restore stderr");
++        close(saved);
++#endif
++        reader.join();
++#ifdef _WIN32
++        CloseHandle(server);
++        return std::move(writes);
++#else
++        close(source);
++        std::string text;
++        for (const auto& write : writes) text += write;
++        std::vector<std::string> lines;
++        std::size_t start = 0;
++        for (std::size_t end = text.find('\n'); end != std::string::npos; end = text.find('\n', start)) {
++            lines.push_back(text.substr(start, end + 1 - start));
++            start = end + 1;
++        }
++        if (start < text.size()) lines.push_back(text.substr(start));
++        return lines;
++#endif
++    }
++
++    static bool CountsWrites() {
++#ifdef _WIN32
++        return true;
++#else
++        return false;
++#endif
++    }
++
++private:
++    void collect() {
++        std::vector<char> buffer(1u << 16u);
++        for (;;) {
++#ifdef _WIN32
++            DWORD count = 0;
++            if (ReadFile(server, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) == 0) return;
++            writes.emplace_back(buffer.data(), count);
++#else
++            const auto count = ::read(source, buffer.data(), buffer.size());
++            if (count <= 0) return;
++            writes.emplace_back(buffer.data(), static_cast<std::size_t>(count));
++#endif
++        }
++    }
++
++    static inline int serial = 0;
++#ifdef _WIN32
++    HANDLE server = INVALID_HANDLE_VALUE;
++#else
++    int source = -1;
++#endif
++    int saved = -1;
++    std::thread reader;
++    std::vector<std::string> writes;
++};
++
++int PrintForwarded(const char* format, ...) {
++    std::va_list arguments;
++    va_start(arguments, format);
++    const int result = std::vfprintf(Stream(), format, arguments);
++    va_end(arguments);
++    return result;
++}
++
++void CheckOneCallIsOneWrite() {
++    CapturedStandardError capture;
++    const int direct = std::fprintf(Stream(), "[trophy] %s: %d trophies, %d groups, texts in %s\n", "/app0/sce_sys/trophy2/trophy00.ucp", 131, 1, "en-US");
++    const int forwarded = PrintForwarded("[staging] adaptive: 0x%llx+0x%llx GPU %.1f ms/frame staged, %.1f in place\n", 0x200000000ull, 0xca80000ull, 91.0, 73.0);
++    const int empty = std::fprintf(Stream(), "%s", "");
++    const auto writes = capture.Finish();
++    const std::string first = "[trophy] /app0/sce_sys/trophy2/trophy00.ucp: 131 trophies, 1 groups, texts in en-US\n";
++    const std::string second = "[staging] adaptive: 0x200000000+0xca80000 GPU 91.0 ms/frame staged, 73.0 in place\n";
++    Require(direct == static_cast<int>(first.size()) && forwarded == static_cast<int>(second.size()) && empty == 0, "fprintf did not return the number of characters");
++    Require(writes.size() == 2, "two formatted lines reached the stream in " + std::to_string(writes.size()) + " pieces");
++    Require(writes[0] == first && writes[1] == second, "a formatted line changed on the way to the stream");
++}
++
++void CheckEveryLengthIsOneWrite() {
++    constexpr std::size_t Longest = 67;
++    CapturedStandardError capture;
++    for (std::size_t length = 0; length <= Longest; ++length) std::fprintf(Stream(), "%s\n", std::string(length, 'z').c_str());
++    for (std::size_t length = 1; length <= Longest; ++length) std::fputs((std::string(length, 'w') + "\n").c_str(), Stream());
++    const auto writes = capture.Finish();
++    Require(writes.size() == 2 * Longest + 1, "lines of every length up to " + std::to_string(Longest) + " took " + std::to_string(writes.size()) + " writes for " + std::to_string(2 * Longest + 1) + " calls");
++    for (std::size_t length = 0; length <= Longest; ++length) Require(writes[length] == std::string(length, 'z') + "\n", "a formatted line of " + std::to_string(length) + " characters was cut");
++    for (std::size_t length = 1; length <= Longest; ++length) Require(writes[Longest + length] == std::string(length, 'w') + "\n", "a plain line of " + std::to_string(length) + " characters was cut");
++}
++
++void CheckLongLineIsOneWrite() {
++    const std::string payload(5000, 'x');
++    CapturedStandardError capture;
++    const int written = std::fprintf(Stream(), "[dispatch-io] %s end %d\n", payload.c_str(), 42);
++    const auto writes = capture.Finish();
++    const std::string expected = "[dispatch-io] " + payload + " end 42\n";
++    Require(written == static_cast<int>(expected.size()), "a long line did not return its length");
++    std::string joined;
++    for (const auto& write : writes) joined += write;
++    Require(joined == expected, "a long line changed on the way to the stream");
++    if (CapturedStandardError::CountsWrites()) Require(writes.size() == 1, "a 5 KiB line reached the stream in " + std::to_string(writes.size()) + " pieces");
++}
++
++void CheckBurstKeepsWholeLines() {
++    constexpr int Threads = 8;
++    constexpr int Lines = 250;
++    CapturedStandardError capture;
++    {
++        std::vector<std::thread> threads;
++        for (int thread = 0; thread < Threads; ++thread) {
++            threads.emplace_back([thread] {
++                for (int line = 0; line < Lines; ++line) {
++                    std::fprintf(Stream(), "[burst] thread %02d line %04d %s %.3f\n", thread, line, "a few words that another thread could cut", line / 8.0);
++                    std::fprintf(Stream(), "[burst] thread %02d note %04d\n[burst] thread %02d second %04d\n", thread, line, thread, line);
++                }
++            });
++        }
++        threads.emplace_back([] {
++            for (int line = 0; line < Lines; ++line) std::fputs("[plain] a line written without formatting\n", Stream());
++        });
++        for (auto& thread : threads) thread.join();
++    }
++    const auto writes = capture.Finish();
++    std::map<int, int> next;
++    std::size_t plain = 0;
++    std::size_t formatted = 0;
++    const auto take = [&](const std::string& line) {
++        if (line == "[plain] a line written without formatting\n") {
++            ++plain;
++            return;
++        }
++        int thread = -1;
++        int index = -1;
++        char kind[16] = "";
++        Require(std::sscanf(line.c_str(), "[burst] thread %d %15s %d", &thread, kind, &index) == 3, "a line was cut: " + line);
++        char expected[160];
++        const int step = next[thread];
++        if (step % 3 == 0) std::snprintf(expected, sizeof(expected), "[burst] thread %02d line %04d %s %.3f\n", thread, step / 3, "a few words that another thread could cut", (step / 3) / 8.0);
++        else std::snprintf(expected, sizeof(expected), "[burst] thread %02d %s %04d\n", thread, step % 3 == 1 ? "note" : "second", step / 3);
++        Require(line == expected, "a line was cut or out of order: " + line);
++        ++next[thread];
++        ++formatted;
++    };
++    for (const auto& write : writes) {
++        Require(!write.empty() && write.back() == '\n', "a write ended inside a line: " + write);
++        std::size_t start = 0;
++        for (std::size_t end = write.find('\n'); end != std::string::npos; end = write.find('\n', start)) {
++            take(write.substr(start, end + 1 - start));
++            start = end + 1;
++        }
++    }
++    Require(plain == Lines && formatted == static_cast<std::size_t>(Threads) * Lines * 3, "lines were lost in the burst");
++    if (CapturedStandardError::CountsWrites()) Require(writes.size() == static_cast<std::size_t>(Threads) * Lines * 2 + Lines, "the burst took " + std::to_string(writes.size()) + " writes for " + std::to_string(Threads * Lines * 2 + Lines) + " calls");
++}
++
++void CheckBufferedFileKeepsItsText() {
++    std::FILE* const file = std::tmpfile();
++    Require(file != nullptr, "cannot create a temporary file");
++    const std::string payload(3000, 'y');
++    const int shortLine = std::fprintf(file, "value %d and %s\n", 7, "text");
++    const int longLine = std::fprintf(file, "%s\n", payload.c_str());
++    Require(shortLine == 17 && longLine == 3001, "fprintf into a file did not return the number of characters");
++    std::rewind(file);
++    std::string text(4000, '\0');
++    text.resize(std::fread(text.data(), 1, text.size(), file));
++    std::fclose(file);
++    Require(text == "value 7 and text\n" + payload + "\n", "fprintf into a buffered file changed the text");
++}
++
++}
++
++int main() {
++    CheckOneCallIsOneWrite();
++    CheckEveryLengthIsOneWrite();
++    CheckLongLineIsOneWrite();
++    CheckBurstKeepsWholeLines();
++    CheckBufferedFileKeepsItsText();
++    std::puts("host print single write tests passed");
++    return 0;
++}
+diff --git a/core/libs/prx/libc/tests/RuntimeAssertion.cpp b/core/libs/prx/libc/tests/RuntimeAssertion.cpp
+new file mode 100644
+index 0000000..80dcd6c
+--- /dev/null
++++ b/core/libs/prx/libc/tests/RuntimeAssertion.cpp
+@@ -0,0 +1,19 @@
++#include "prx/libc/include/exceptions/Runtime.hpp"
++#include <cstdlib>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++int main(int argc, char** argv) {
++    if (argc != 5 && argc != 6) return 2;
++#ifdef _WIN32
++    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
++    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
++#endif
++    static char errorBuffer[4096];
++    if (argc == 6 && std::setvbuf(stderr, errorBuffer, _IOFBF, sizeof(errorBuffer)) != 0) return 4;
++    LibcRuntimeAssertion(argv[1], static_cast<int>(std::strtol(argv[2], nullptr, 10)), argv[3], argv[4]);
++}
+diff --git a/core/libs/prx/libkernel/Apr/src/Apr.cpp b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+index 93804f2..edd36e8 100644
+--- a/core/libs/prx/libkernel/Apr/src/Apr.cpp
++++ b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+@@ -29,6 +29,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <new>
+ #include <set>
+@@ -309,7 +310,260 @@ std::optional<AprFile> _findFile(std::uint32_t id) {
+     return g_files[id];
+ }
+ 
+-int _readFile(const Apr::ReadFileCommand& command) {
++#ifdef _WIN32
++constexpr std::uint64_t HeldFileBytes = 16ull * 1024ull * 1024ull;
++constexpr std::uint32_t PieceBytes = 256u * 1024u;
++constexpr std::size_t PiecesInFlight = 32;
++constexpr std::uint64_t StagedBytesLimit = 256ull * 1024ull * 1024ull;
++
++std::atomic<std::uint64_t>& g_stagedBytes = *new std::atomic<std::uint64_t>(0);
++std::mutex& g_heldFilesLock = *new std::mutex();
++std::unordered_map<std::uint32_t, HANDLE>& g_heldFiles = *new std::unordered_map<std::uint32_t, HANDLE>();
++
++HANDLE _openHostFile(const std::filesystem::path& path) {
++    return CreateFileW(_hostPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++}
++
++struct Piece {
++    OVERLAPPED overlapped{};
++    std::unique_ptr<char[]> staging;
++    DWORD wanted = 0;
++    DWORD obtained = 0;
++    bool pending = false;
++    bool failed = false;
++};
++
++struct Flights;
++
++class Flight {
++public:
++    Flight(std::uint32_t fileId, std::uint64_t destination, std::uint64_t offset, std::uint64_t size, std::size_t* flying)
++        : fileId(fileId), destination(destination), offset(offset), size(size), flying(flying ? flying : &alone) {
++        const auto found = _findFile(fileId);
++        if (!found) return;
++        path = found->path;
++        if (found->size >= HeldFileBytes) {
++            std::lock_guard lock(g_heldFilesLock);
++            auto& held = g_heldFiles.try_emplace(fileId, INVALID_HANDLE_VALUE).first->second;
++            if (held == INVALID_HANDLE_VALUE) held = _openHostFile(found->path);
++            handle = held;
++        } else {
++            handle = _openHostFile(found->path);
++            owned = handle != INVALID_HANDLE_VALUE;
++        }
++    }
++
++    Flight(const Flight&) = delete;
++    Flight& operator=(const Flight&) = delete;
++
++    ~Flight() {
++        Abandon();
++    }
++
++    bool Matches(const Apr::ReadFileCommand& command) const {
++        return command.fileId == fileId && command.destination == destination && command.offset == offset && command.size == size;
++    }
++
++    bool Started() const {
++        return handle == INVALID_HANDLE_VALUE || ended || next == size;
++    }
++
++    bool Start(bool budgeted) {
++        if (Started()) return false;
++        const auto wanted = static_cast<DWORD>(std::min<std::uint64_t>(size - next, PieceBytes));
++        if (budgeted && g_stagedBytes.load(std::memory_order_relaxed) + wanted > StagedBytesLimit) return false;
++        std::unique_ptr<char[]> staging(new (std::nothrow) char[wanted]);
++        if (!staging) {
++            if (budgeted || !pieces.empty()) return false;
++            broken = true;
++            ended = true;
++            return false;
++        }
++        auto& piece = pieces.emplace_back();
++        piece.wanted = wanted;
++        piece.staging = std::move(staging);
++        const std::uint64_t from = offset + next;
++        piece.overlapped.Offset = static_cast<DWORD>(from);
++        piece.overlapped.OffsetHigh = static_cast<DWORD>(from >> 32u);
++        piece.overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        g_stagedBytes.fetch_add(wanted, std::memory_order_relaxed);
++        ++*flying;
++        next += wanted;
++        if (piece.overlapped.hEvent == nullptr) {
++            piece.failed = true;
++            return true;
++        }
++        if (ReadFile(handle, piece.staging.get(), wanted, nullptr, &piece.overlapped) || GetLastError() == ERROR_IO_PENDING) {
++            piece.pending = true;
++            return true;
++        }
++        if (GetLastError() != ERROR_HANDLE_EOF) piece.failed = true;
++        return true;
++    }
++
++    void Fill() {
++        while (*flying < PiecesInFlight && Start(true)) {
++        }
++    }
++
++    void Abandon() {
++        abandoned = true;
++        for (auto& piece : pieces) {
++            if (piece.pending) CancelIoEx(handle, &piece.overlapped);
++        }
++        while (!pieces.empty()) {
++            Wait(pieces.front());
++            Release();
++        }
++        if (owned) CloseHandle(handle);
++        owned = false;
++        handle = INVALID_HANDLE_VALUE;
++    }
++
++    template <typename TFailed>
++    int Finish(Flights* flights, const TFailed& failed);
++
++private:
++    void Wait(Piece& piece) {
++        if (!piece.pending) return;
++        piece.pending = false;
++        DWORD obtained = 0;
++        bool read = GetOverlappedResult(handle, &piece.overlapped, &obtained, TRUE) != 0;
++        if (!read && GetLastError() == ERROR_OPERATION_ABORTED && !abandoned) {
++            obtained = 0;
++            read = (ReadFile(handle, piece.staging.get(), piece.wanted, nullptr, &piece.overlapped) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(handle, &piece.overlapped, &obtained, TRUE);
++        }
++        if (read || GetLastError() == ERROR_HANDLE_EOF) piece.obtained = obtained;
++        else piece.failed = true;
++    }
++
++    void Release() {
++        auto& piece = pieces.front();
++        if (piece.overlapped.hEvent != nullptr) CloseHandle(piece.overlapped.hEvent);
++        g_stagedBytes.fetch_sub(piece.wanted, std::memory_order_relaxed);
++        --*flying;
++        pieces.pop_front();
++    }
++
++    std::uint32_t fileId;
++    std::uint64_t destination;
++    std::uint64_t offset;
++    std::uint64_t size;
++    std::size_t* flying;
++    std::size_t alone = 0;
++    std::filesystem::path path;
++    HANDLE handle = INVALID_HANDLE_VALUE;
++    bool owned = false;
++    bool ended = false;
++    bool broken = false;
++    bool abandoned = false;
++    std::uint64_t next = 0;
++    std::deque<Piece> pieces;
++};
++
++std::uint64_t _counterNanos() {
++    LARGE_INTEGER ticks{};
++    LARGE_INTEGER rate{};
++    QueryPerformanceCounter(&ticks);
++    QueryPerformanceFrequency(&rate);
++    const auto whole = static_cast<std::uint64_t>(ticks.QuadPart / rate.QuadPart);
++    const auto part = static_cast<std::uint64_t>(ticks.QuadPart % rate.QuadPart);
++    return whole * 1000000000ull + part * 1000000000ull / static_cast<std::uint64_t>(rate.QuadPart);
++}
++
++struct Flights {
++    std::deque<Flight> list;
++    std::size_t taken = 0;
++    std::size_t starting = 0;
++    std::size_t flying = 0;
++    std::uint64_t bytes = 0;
++    std::uint64_t plannedNanos = 0;
++
++    void Report() const {
++        static const bool timing = std::getenv("APS5_APR_TIMING") != nullptr;
++        if (timing) std::fprintf(stderr, "[apr-reads] start_ns=%llu end_ns=%llu reads=%zu bytes=%llu\n", static_cast<unsigned long long>(plannedNanos), static_cast<unsigned long long>(_counterNanos()), list.size(), static_cast<unsigned long long>(bytes));
++    }
++
++    void Pump() {
++        while (flying < PiecesInFlight) {
++            while (starting < list.size() && list[starting].Started()) ++starting;
++            if (starting == list.size() || !list[starting].Start(true)) return;
++        }
++    }
++
++    Flight* Take(const Apr::ReadFileCommand& command) {
++        if (taken == list.size()) return nullptr;
++        Flight& flight = list[taken++];
++        if (flight.Matches(command)) return &flight;
++        flight.Abandon();
++        return nullptr;
++    }
++};
++
++template <typename TFailed>
++int Flight::Finish(Flights* flights, const TFailed& failed) {
++    if (handle == INVALID_HANDLE_VALUE) {
++        std::error_code missing;
++        return failed(std::filesystem::exists(_hostPath(path), missing) ? SCE_KERNEL_ERROR_EIO : SCE_KERNEL_ERROR_ENOENT, "cannot open the file");
++    }
++    struct Landed {
++        Flight& flight;
++        ~Landed() {
++            flight.Abandon();
++        }
++    } landed{*this};
++    if (flights) flights->Pump();
++    else Fill();
++    for (auto& piece : pieces) Wait(piece);
++    const GuestArena::HostWrite guard(reinterpret_cast<void*>(destination), size);
++    if (!guard.Open()) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
++    std::uint64_t read = 0;
++    while (read < size) {
++        if (pieces.empty() && !Start(false)) break;
++        auto& piece = pieces.front();
++        Wait(piece);
++        const bool whole = !piece.failed && piece.obtained == piece.wanted;
++        if (piece.failed) broken = true;
++        else if (piece.obtained != 0) std::memcpy(reinterpret_cast<char*>(destination) + read, piece.staging.get(), piece.obtained);
++        if (!piece.failed) read += piece.obtained;
++        Release();
++        if (!whole) {
++            ended = true;
++            break;
++        }
++        if (flights) flights->Pump();
++        else Fill();
++    }
++    if (broken) return failed(SCE_KERNEL_ERROR_EIO, "the host read failed");
++    if (read != size) {
++        LARGE_INTEGER fileSize{};
++        if (!GetFileSizeEx(handle, &fileSize) || offset + read < static_cast<std::uint64_t>(fileSize.QuadPart)) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
++        std::memset(reinterpret_cast<char*>(destination) + read, 0, static_cast<std::size_t>(size - read));
++    }
++    return 0;
++}
++
++int _readFile(const Apr::ReadFileCommand& command, Flights* flights) {
++    static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
++    const auto failed = [&](int status, const char* why) {
++        if (trace) std::fprintf(stderr, "[apr] read of file %u failed: %s (0x%x)\n", command.fileId, why, static_cast<unsigned>(status));
++        return status;
++    };
++    Flight* planned = flights ? flights->Take(command) : nullptr;
++    const auto found = _findFile(command.fileId);
++    if (!found) return failed(SCE_KERNEL_ERROR_ENOENT, "unknown file id");
++    if (trace) std::fprintf(stderr, "[apr] read %s offset=0x%llx size=0x%llx -> 0x%llx\n", found->path.string().c_str(), static_cast<unsigned long long>(command.offset), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.destination));
++    if (planned) return planned->Finish(flights, failed);
++    Flight single(command.fileId, command.destination, command.offset, command.size, nullptr);
++    return single.Finish(nullptr, failed);
++}
++#else
++struct Flights {
++    void Report() const {
++    }
++};
++
++int _readFile(const Apr::ReadFileCommand& command, Flights*) {
+     static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
+     const auto found = _findFile(command.fileId);
+     const auto failed = [&](int status, const char* why) {
+@@ -347,6 +601,7 @@ int _readFile(const Apr::ReadFileCommand& command) {
+     }
+     return 0;
+ }
++#endif
+ 
+ std::string _addressText(std::uint64_t address) {
+     char text[24];
+@@ -354,7 +609,13 @@ std::string _addressText(std::uint64_t address) {
+     return text;
+ }
+ 
++bool _traceCommands() {
++    static const bool trace = std::getenv("APS5_APR_TRACE") != nullptr;
++    return trace;
++}
++
+ void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
++    if (_traceCommands()) std::fprintf(stderr, "[apr-trace] store 0x%llx = 0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(value));
+     if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), &value, sizeof(value)))
+         throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
+     std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(value, std::memory_order_release);
+@@ -731,24 +992,136 @@ struct ReadCursor {
+     std::uint64_t nextOffset = 0;
+ };
+ 
+-void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read, int& status) {
+-    if (opcode != Apr::Opcode::ReadFile) {
+-        if (!read.valid) throw std::runtime_error("APR: gather or scatter read without a preceding read");
+-        command.fileId = read.fileId;
+-        if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
+-        if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
+-    }
+-    if (const int failure = _readFile(command); failure != 0 && status == 0) status = failure;
++bool _resolveRead(Apr::Opcode opcode, Apr::ReadFileCommand& command, const ReadCursor& read) {
++    if (opcode == Apr::Opcode::ReadFile) return true;
++    if (!read.valid) return false;
++    command.fileId = read.fileId;
++    if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
++    if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
++    return true;
++}
++
++void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read, int& status, Flights* flights) {
++    if (!_resolveRead(opcode, command, read)) throw std::runtime_error("APR: gather or scatter read without a preceding read");
++    if (const int failure = _readFile(command, flights); failure != 0 && status == 0) status = failure;
+     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
+ }
+ 
++std::uint64_t _compactGatherOffset(const Apr::CompactReadFileGatherCommand& command) {
++    return static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
++}
++
++constexpr std::uint64_t CompactGatherOffsetLimit = 0x10000000000ull;
++
++std::shared_ptr<Flights> _planReads(const std::uint8_t* base, std::uint32_t bytes) {
++#ifdef _WIN32
++    auto flights = std::make_shared<Flights>();
++    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)};
++    ReadCursor read;
++    const auto plan = [&](Apr::Opcode opcode, Apr::ReadFileCommand command) {
++        if (!_resolveRead(opcode, command, read)) return false;
++        flights->list.emplace_back(command.fileId, command.destination, command.offset, command.size, &flights->flying);
++        flights->bytes += command.size;
++        read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
++        return true;
++    };
++    try {
++        std::uint32_t cursor = 0;
++        while (bytes - cursor >= Apr::NopHeaderBytes) {
++            std::uint32_t first;
++            std::memcpy(&first, base + cursor, sizeof(first));
++            if (Apr::IsNopHeader(first)) {
++                const std::uint32_t skipped = Apr::NopDwords(first) * Apr::NopHeaderBytes;
++                if (skipped > bytes - cursor) break;
++                cursor += skipped;
++                continue;
++            }
++            if (sizeof(Apr::CommandHeader) > bytes - cursor) break;
++            Apr::CommandHeader header;
++            std::memcpy(&header, base + cursor, sizeof(header));
++            if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
++                if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) break;
++                Apr::CompactReadFileGatherCommand command;
++                std::memcpy(&command, base + cursor, sizeof(command));
++                const auto offset = _compactGatherOffset(command);
++                if (offset >= CompactGatherOffsetLimit) break;
++                if (!plan(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset})) break;
++                cursor += sizeof(command);
++                continue;
++            }
++            if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) break;
++            if (header.opcode == Apr::Opcode::ReadFile || header.opcode == Apr::Opcode::ReadFileGather || header.opcode == Apr::Opcode::ReadFileScatter || header.opcode == Apr::Opcode::ReadFileGatherScatter) {
++                if (!plan(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor))) break;
++            } else if (header.opcode == Apr::Opcode::ResetGatherScatterState) {
++                read = {};
++            }
++            cursor += header.bytes;
++        }
++    } catch (const std::exception&) {
++    }
++    if (flights->list.empty()) return nullptr;
++    flights->plannedNanos = _counterNanos();
++    flights->Pump();
++    return flights;
++#else
++    static_cast<void>(base);
++    static_cast<void>(bytes);
++    return nullptr;
++#endif
++}
++
+ struct Deferred {
+     std::uint32_t cursor = 0;
+     ReadCursor read;
+     int status = 0;
+ };
+ 
+-std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
++void _traceBuffer(const std::uint8_t* base, std::uint32_t bytes, std::uint32_t id, std::uint32_t priority, bool queued) {
++    std::string line = "[apr-trace] submit " + std::to_string(id) + " priority " + std::to_string(priority) + (queued ? " queued:" : " idle:");
++    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)};
++    std::uint32_t cursor = 0;
++    char text[160];
++    while (bytes - cursor >= Apr::NopHeaderBytes && line.size() < 3000) {
++        std::uint32_t first;
++        std::memcpy(&first, base + cursor, sizeof(first));
++        if (Apr::IsNopHeader(first)) {
++            const std::uint32_t skipped = Apr::NopDwords(first) * Apr::NopHeaderBytes;
++            if (skipped > bytes - cursor) break;
++            cursor += skipped;
++            continue;
++        }
++        if (sizeof(Apr::CommandHeader) > bytes - cursor) break;
++        Apr::CommandHeader header;
++        std::memcpy(&header, base + cursor, sizeof(header));
++        if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
++            Apr::CompactReadFileGatherCommand command;
++            if (sizeof(command) > bytes - cursor) break;
++            std::memcpy(&command, base + cursor, sizeof(command));
++            std::snprintf(text, sizeof(text), " gather(+%llu)", static_cast<unsigned long long>(command.sizeMinusOne) + 1u);
++            line += text;
++            cursor += sizeof(command);
++            continue;
++        }
++        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) break;
++        if (header.opcode == Apr::Opcode::ReadFile || header.opcode == Apr::Opcode::ReadFileGather || header.opcode == Apr::Opcode::ReadFileScatter || header.opcode == Apr::Opcode::ReadFileGatherScatter) {
++            const auto command = _read<Apr::ReadFileCommand>(buffer, cursor);
++            std::snprintf(text, sizeof(text), " read%u(file %u to 0x%llx +%llu at %llu)", static_cast<unsigned>(header.opcode), command.fileId, static_cast<unsigned long long>(command.destination), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
++        } else if (header.opcode == Apr::Opcode::WriteAddress) {
++            const auto command = _read<Apr::WriteAddressCommand>(buffer, cursor);
++            std::snprintf(text, sizeof(text), " store(0x%llx = 0x%llx)", static_cast<unsigned long long>(command.address), static_cast<unsigned long long>(command.value));
++        } else if (header.opcode == Apr::Opcode::WaitOnAddress || header.opcode == Apr::Opcode::WaitOnCounter) {
++            const auto command = _read<Apr::WaitCommand>(buffer, cursor);
++            std::snprintf(text, sizeof(text), " wait%u(0x%llx cmp %u ref 0x%llx mask 0x%llx counter %u)", static_cast<unsigned>(header.opcode), static_cast<unsigned long long>(command.address), static_cast<unsigned>(command.compare), static_cast<unsigned long long>(command.reference), static_cast<unsigned long long>(command.mask), command.counter);
++        } else {
++            std::snprintf(text, sizeof(text), " op%u", static_cast<unsigned>(header.opcode));
++        }
++        line += text;
++        cursor += header.bytes;
++    }
++    std::fprintf(stderr, "%s\n", line.c_str());
++}
++
++std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false, Flights* flights = nullptr) {
+     std::uint32_t cursor = start;
+     while (cursor < buffer.offset) {
+         if (buffer.offset - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
+@@ -767,9 +1140,9 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
+             if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact gather command");
+             Apr::CompactReadFileGatherCommand command;
+             std::memcpy(&command, buffer.base + cursor, sizeof(command));
+-            const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
+-            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
+-            _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, status);
++            const auto offset = _compactGatherOffset(command);
++            if (offset >= CompactGatherOffsetLimit) throw std::runtime_error("APR: malformed compact gather offset");
++            _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, status, flights);
+             cursor += sizeof(command);
+             continue;
+         }
+@@ -783,7 +1156,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
+         case Apr::Opcode::ReadFileGather:
+         case Apr::Opcode::ReadFileScatter:
+         case Apr::Opcode::ReadFileGatherScatter:
+-            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read, status);
++            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read, status, flights);
+             break;
+         case Apr::Opcode::ResetGatherScatterState:
+             read = {};
+@@ -900,6 +1273,7 @@ struct AprQueue {
+         std::vector<std::uint8_t> commands;
+         Deferred resume;
+         std::uint32_t id = 0;
++        std::shared_ptr<Flights> flights;
+     };
+     std::deque<Work> pending;
+     bool running = false;
+@@ -948,7 +1322,9 @@ AprQueue* _startQueue(bool amm) {
+             int status = work.resume.status;
+             try {
+                 const auto bytes = static_cast<std::uint32_t>(work.commands.size());
+-                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, status, work.resume.cursor, work.resume.read);
++                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, status, work.resume.cursor, work.resume.read, false, work.flights.get());
++                if (work.flights) work.flights->Report();
++                work.flights.reset();
+             } catch (const std::exception& error) {
+                 std::fprintf(stderr, "APR: %s\n", error.what());
+                 std::fflush(stderr);
+@@ -997,14 +1373,16 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
+         std::lock_guard lock(queue.mutex);
+         queued = queue.running || !queue.pending.empty();
+     }
++    if (_traceCommands()) _traceBuffer(base, bytes, id, priority, queued);
++    auto flights = amm ? nullptr : _planReads(base, bytes);
+     const auto enqueue = [&](Deferred resume) {
+         {
+             std::lock_guard lock(queue.mutex);
+-            queue.pending.push_back({std::vector<std::uint8_t>(base, base + bytes), resume, id});
++            queue.pending.push_back({std::vector<std::uint8_t>(base, base + bytes), resume, id, std::move(flights)});
+         }
+         queue.ready.notify_one();
+     };
+-    if (queued) {
++    if (queued || flights) {
+         enqueue({});
+         return id;
+     }
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 6ab92ea..4b5fb44 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1447,6 +1447,16 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_pthread_rwlock PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
++    add_test_executable(guest_rwlock_stress_tests ${LIBS_INCLUDE_DIR}/tests/GuestRwlockStress.cpp)
++    target_include_directories(guest_rwlock_stress_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_rwlock_stress_tests PRIVATE libkernel libc)
++    configure_windows_unwind(guest_rwlock_stress_tests)
++    add_test(NAME guest_rwlock_stress COMMAND guest_rwlock_stress_tests)
++    set_tests_properties(guest_rwlock_stress PROPERTIES TIMEOUT 60)
++    if(WIN32)
++        set_tests_properties(guest_rwlock_stress PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++    endif()
+     add_test_executable(guest_rwlock_retire_tests ${LIBS_INCLUDE_DIR}/tests/GuestRwlockRetire.cpp)
+     target_include_directories(guest_rwlock_retire_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_rwlock_retire_tests PRIVATE libkernel libc)
+diff --git a/core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp b/core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp
+index 0b88460..e7705fb 100644
+--- a/core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp
++++ b/core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp
+@@ -2404,6 +2404,64 @@ bool DirectMemoryViewFiles_nid_no_patch(int* guestFile, int* directFile) {
+ #endif
+ }
+ 
++bool DirectMemoryGuardImport_nid_no_patch(std::uint64_t viewOffset, std::size_t bytes) {
++#ifdef _WIN32
++    auto& guestView = View();
++    if (guestView.view == nullptr || bytes == 0) return false;
++    std::vector<std::uintptr_t> starts;
++    std::vector<std::size_t> sizes;
++    if (viewOffset < guestView.guestBytes) {
++        starts.push_back(static_cast<std::uintptr_t>(viewOffset));
++        sizes.push_back(static_cast<std::size_t>(std::min<std::uint64_t>(bytes, guestView.guestBytes - viewOffset)));
++    } else {
++        const auto first = viewOffset - guestView.guestBytes;
++        const auto last = first + bytes;
++        std::unique_lock lock(g_directLock, std::try_to_lock);
++        for (unsigned attempt = 0; !lock.owns_lock() && attempt < 4000; ++attempt) {
++            SwitchToThread();
++            lock.try_lock();
++        }
++        if (!lock.owns_lock()) return false;
++        auto span = g_physicalSpans.lower_bound(first);
++        if (span != g_physicalSpans.begin() && std::prev(span)->second.end > first) --span;
++        for (; span != g_physicalSpans.end() && span->first < last; ++span) {
++            for (const auto base : span->second.bases) {
++                const auto mapping = g_directMappings.find(base);
++                if (mapping == g_directMappings.end()) continue;
++                const auto mappingLast = mapping->second.phys + (mapping->second.end - mapping->first);
++                const auto from = std::max(first, mapping->second.phys);
++                const auto to = std::min(last, mappingLast);
++                if (from >= to) continue;
++                const auto start = mapping->first + static_cast<std::uintptr_t>(from - mapping->second.phys);
++                if (std::find(starts.begin(), starts.end(), start) != starts.end()) continue;
++                starts.push_back(start);
++                sizes.push_back(static_cast<std::size_t>(to - from));
++            }
++        }
++    }
++    GuestArena::GuestArenaBeginImportGuard_nid_no_patch(starts.data(), sizes.data(), starts.size());
++    return true;
++#else
++    (void)viewOffset;
++    (void)bytes;
++    return false;
++#endif
++}
++
++void DirectMemoryReleaseImport_nid_no_patch() {
++#ifdef _WIN32
++    GuestArena::GuestArenaEndImportGuard_nid_no_patch();
++#endif
++}
++
++void DirectMemoryImportGuardCounts_nid_no_patch(std::uint64_t* guards, std::uint64_t* guardedSubpages, std::uint64_t* waits) {
++#ifdef _WIN32
++    GuestArena::GuestArenaImportGuardCounts_nid_no_patch(guards, guardedSubpages, waits);
++#else
++    *guards = *guardedSubpages = *waits = 0;
++#endif
++}
++
+ void DirectMemoryWatchProtections_nid_no_patch(DirectMemoryProtectionObserver observer) {
+     std::lock_guard lock(g_protectionLock);
+     View().protectionObserver.store(observer, std::memory_order_release);
+diff --git a/core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp b/core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp
+index 2171dc2..0070a50 100644
+--- a/core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp
++++ b/core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp
+@@ -76,6 +76,9 @@ bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std:
+ bool DirectMemoryViewFiles_nid_no_patch(int* guestFile, int* directFile);
+ using DirectMemoryProtectionObserver = void (*)(std::uintptr_t address, std::size_t bytes, int protection);
+ void DirectMemoryWatchProtections_nid_no_patch(DirectMemoryProtectionObserver observer);
++bool DirectMemoryGuardImport_nid_no_patch(std::uint64_t viewOffset, std::size_t bytes);
++void DirectMemoryReleaseImport_nid_no_patch();
++void DirectMemoryImportGuardCounts_nid_no_patch(std::uint64_t* guards, std::uint64_t* guardedSubpages, std::uint64_t* waits);
+ std::size_t DirectMemorySize_nid_no_patch();
+ bool DirectMemoryFind_nid_no_patch(std::int64_t offset, bool findNext, std::int64_t* start, std::int64_t* end, int* memoryType);
+ void GuestPageTableUsage_nid_no_patch(std::uint64_t granularity, std::uint64_t* cpuEntries, std::uint64_t* gpuEntries);
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 91921b1..2d9ce57 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -360,6 +360,19 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         if (result_pat) *result_pat = flag->_pattern;
+         return SCE_KERNEL_ERROR_ETIMEDOUT;
+     }
++    static const bool traceOutputs = std::getenv("APS5_SYNC_TRACE") != nullptr;
++    if (traceOutputs) {
++        static std::atomic<unsigned long long> waits{0};
++        static std::atomic<unsigned> shown{0};
++        const auto here = reinterpret_cast<std::uintptr_t>(&waits) * 0 + reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
++        const auto far = [&](const void* pointer) {
++            const auto there = reinterpret_cast<std::uintptr_t>(pointer);
++            return pointer != nullptr && (here > there ? here - there : there - here) > (std::uintptr_t{64} << 20);
++        };
++        if ((far(timeout) || far(result_pat)) && shown.fetch_add(1) < 400) std::fprintf(stderr, "[sync-trace] event flag '%s' wait: timeout at %p (%d us), result at %p, stack %p, caller %p\n", flag->_name.c_str(), static_cast<void*>(timeout), timeout ? static_cast<int>(*timeout) : -1, static_cast<void*>(result_pat), __builtin_frame_address(0), __builtin_return_address(0));
++        const auto count = waits.fetch_add(1) + 1;
++        if ((count & (count - 1)) == 0) std::fprintf(stderr, "[sync-trace] %llu blocking event flag waits so far ('%s' timeout %d), %u with an output outside the stack\n", count, flag->_name.c_str(), timeout ? static_cast<int>(*timeout) : -1, shown.load());
++    }
+     ++flag->_waiters;
+     WaiterNode waiter;
+     waiter.bitPattern = bit_pattern;
+diff --git a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+index a57ae29..1565a82 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+@@ -72,8 +72,9 @@ struct PthreadRwlockPrivate {
+     std::mutex _state;
+     TimedWait::Condition _changed;
+     std::atomic<std::thread::id> _writer;
+-    std::atomic<int> _readers{0};
+-    int _waitingWriters = 0;
++    // Bit 63: a writer holds the lock. Bits 48..62: writers waiting. Bits 32..47: threads waiting on
++    // _changed (readers and writers). Bits 0..31: readers inside.
++    std::atomic<std::uint64_t> _word{0};
+     std::string _name;
+     bool _named = false;
+ };
+diff --git a/core/libs/prx/libkernel/Pthread/src/Rwlock.cpp b/core/libs/prx/libkernel/Pthread/src/Rwlock.cpp
+index 6193b49..ed6b4cc 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Rwlock.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Rwlock.cpp
+@@ -47,25 +47,68 @@ static bool OwnsWrite(const PthreadRwlockPrivate* lock) {
+ 
+ static thread_local int readLocksHeld = 0;
+ 
+-static bool ReaderMayEnter(const PthreadRwlockPrivate* lock) {
+-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && (lock->_waitingWriters == 0 || readLocksHeld != 0);
++static constexpr std::uint64_t WRITER = std::uint64_t{1} << 63;
++static constexpr std::uint64_t WAITING_WRITER = std::uint64_t{1} << 48;
++static constexpr std::uint64_t WAITING_WRITERS = WRITER - WAITING_WRITER;
++static constexpr std::uint64_t SLEEPER = std::uint64_t{1} << 32;
++static constexpr std::uint64_t SLEEPERS = WAITING_WRITER - SLEEPER;
++static constexpr std::uint64_t READERS = SLEEPER - 1;
++static constexpr int ENTRY_SPINS = 64;
++
++static void Pause() {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#else
++    std::this_thread::yield();
++#endif
+ }
+ 
+-static bool WriterMayEnter(const PthreadRwlockPrivate* lock) {
+-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && lock->_readers.load(std::memory_order_acquire) == 0;
++// A reader enters unless a writer holds the lock or writers wait; a thread that already holds a
++// read lock is let in past waiting writers, which would otherwise wait for it forever.
++static bool TryEnterRead(PthreadRwlockPrivate* lock) {
++    std::uint64_t word = lock->_word.load();
++    for (;;) {
++        if ((word & WRITER) != 0 || ((word & WAITING_WRITERS) != 0 && readLocksHeld == 0)) return false;
++        if (lock->_word.compare_exchange_weak(word, word + 1)) {
++            ++readLocksHeld;
++            return true;
++        }
++    }
+ }
+ 
+-static int EnterRead(PthreadRwlockPrivate* lock) {
+-    lock->_readers.fetch_add(1, std::memory_order_release);
+-    ++readLocksHeld;
+-    return SCE_OK;
++static bool TryEnterWrite(PthreadRwlockPrivate* lock) {
++    std::uint64_t word = lock->_word.load();
++    for (;;) {
++        if ((word & (WRITER | READERS)) != 0) return false;
++        if (lock->_word.compare_exchange_weak(word, word | WRITER)) {
++            lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
++            return true;
++        }
++    }
+ }
+ 
+-static int EnterWrite(PthreadRwlockPrivate* lock) {
+-    lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
+-    return SCE_OK;
++template <class TTry>
++static bool SpinEnter(TTry tryEnter) {
++    for (int spin = 0; spin < ENTRY_SPINS; ++spin) {
++        if (tryEnter()) return true;
++        Pause();
++    }
++    return false;
+ }
+ 
++// Registered in the word while the thread may sleep on _changed. A release that sees a sleeper
++// changes the word and notifies under the state mutex; one that sees none touches nothing else.
++struct RwlockSleeper {
++    PthreadRwlockPrivate* lock;
++    std::uint64_t         mark;
++    RwlockSleeper(PthreadRwlockPrivate* owner, bool writer) : lock(owner), mark(writer ? SLEEPER + WAITING_WRITER : SLEEPER) {
++        lock->_word.fetch_add(mark);
++    }
++    ~RwlockSleeper() { lock->_word.fetch_sub(mark); }
++    RwlockSleeper(const RwlockSleeper&) = delete;
++    RwlockSleeper& operator=(const RwlockSleeper&) = delete;
++};
++
+ bool RwlockOperations::LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle) {
+     return GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle));
+ }
+@@ -80,9 +123,7 @@ int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
+         if (lock == nullptr) return SCE_OK;
+         if (lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
+     } while (!slot.compare_exchange_weak(lock, DestroyedRwlock, std::memory_order_acq_rel, std::memory_order_acquire));
+-    if (lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
+-        lock->_readers.load(std::memory_order_acquire) == 0)
+-        delete lock;
++    if ((lock->_word.load() & (WRITER | READERS)) == 0) delete lock;
+     return SCE_OK;
+ }
+ 
+@@ -103,17 +144,18 @@ int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
+     auto* lock = RequireRwlock(rwlock, __func__);
+     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
++    if (SpinEnter([&] { return TryEnterRead(lock); })) return SCE_OK;
+     std::unique_lock state(lock->_state);
+-    lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
+-    return EnterRead(lock);
++    RwlockSleeper sleeper(lock, false);
++    lock->_changed.Wait(state, [&] { return TryEnterRead(lock); });
++    return SCE_OK;
+ }
+ 
+ int APS5_VABI scePthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
+     auto* lock = RequireRwlock(rwlock, __func__);
+     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
+-    std::lock_guard state(lock->_state);
+-    return ReaderMayEnter(lock) ? EnterRead(lock) : SCE_KERNEL_ERROR_EBUSY;
++    return TryEnterRead(lock) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
+ }
+ 
+ int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
+@@ -124,28 +166,29 @@ int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds
+         TimedWait::SleepUntil(deadline);
+         return SCE_KERNEL_ERROR_ETIMEDOUT;
+     }
++    if (TryEnterRead(lock)) return SCE_OK;
+     std::unique_lock state(lock->_state);
+-    if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
+-    return EnterRead(lock);
++    RwlockSleeper sleeper(lock, false);
++    if (!lock->_changed.WaitUntil(state, deadline, [&] { return TryEnterRead(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
++    return SCE_OK;
+ }
+ 
+ int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
+     auto* lock = RequireRwlock(rwlock, __func__);
+     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
++    if (SpinEnter([&] { return TryEnterWrite(lock); })) return SCE_OK;
+     std::unique_lock state(lock->_state);
+-    ++lock->_waitingWriters;
+-    lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
+-    --lock->_waitingWriters;
+-    return EnterWrite(lock);
++    RwlockSleeper sleeper(lock, true);
++    lock->_changed.Wait(state, [&] { return TryEnterWrite(lock); });
++    return SCE_OK;
+ }
+ 
+ int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
+     auto* lock = RequireRwlock(rwlock, __func__);
+     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
+-    std::lock_guard state(lock->_state);
+-    return WriterMayEnter(lock) ? EnterWrite(lock) : SCE_KERNEL_ERROR_EBUSY;
++    return TryEnterWrite(lock) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
+ }
+ 
+ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
+@@ -156,11 +199,15 @@ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds
+         TimedWait::SleepUntil(deadline);
+         return SCE_KERNEL_ERROR_ETIMEDOUT;
+     }
++    if (TryEnterWrite(lock)) return SCE_OK;
+     std::unique_lock state(lock->_state);
+-    ++lock->_waitingWriters;
+-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
+-    --lock->_waitingWriters;
+-    if (acquired) return EnterWrite(lock);
++    bool acquired = false;
++    {
++        RwlockSleeper sleeper(lock, true);
++        acquired = lock->_changed.WaitUntil(state, deadline, [&] { return TryEnterWrite(lock); });
++    }
++    if (acquired) return SCE_OK;
++    // Readers held back by this waiting writer may enter now.
+     lock->_changed.NotifyAll();
+     return SCE_KERNEL_ERROR_ETIMEDOUT;
+ }
+@@ -168,16 +215,37 @@ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds
+ int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
+     auto* lock = RequireRwlock(rwlock, __func__);
+     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+-    std::unique_lock state(lock->_state);
++    std::uint64_t word = lock->_word.load();
+     if (OwnsWrite(lock)) {
+         lock->_writer.store(std::thread::id{}, std::memory_order_release);
+-    } else {
+-        if (lock->_writer.load(std::memory_order_acquire) != std::thread::id{}) return SCE_KERNEL_ERROR_EPERM;
+-        if (lock->_readers.load(std::memory_order_acquire) == 0) return SCE_KERNEL_ERROR_EPERM;
+-        if (readLocksHeld != 0) --readLocksHeld;
+-        if (lock->_readers.fetch_sub(1, std::memory_order_acq_rel) != 1) return SCE_OK;
++        for (;;) {
++            if ((word & SLEEPERS) != 0) {
++                std::lock_guard state(lock->_state);
++                lock->_word.fetch_and(~WRITER);
++                lock->_changed.NotifyAll();
++                return SCE_OK;
++            }
++            // Fails if a sleeper registers meanwhile; without one nothing is touched after the release.
++            if (lock->_word.compare_exchange_weak(word, word & ~WRITER)) return SCE_OK;
++        }
+     }
+-    lock->_changed.NotifyAll();
++    for (;;) {
++        if ((word & WRITER) != 0 || (word & READERS) == 0) return SCE_KERNEL_ERROR_EPERM;
++        if ((word & READERS) == 1 && (word & SLEEPERS) != 0) {
++            // The last reader leaves while threads sleep: release and notify under the mutex.
++            std::lock_guard state(lock->_state);
++            word = lock->_word.load();
++            for (;;) {
++                if ((word & WRITER) != 0 || (word & READERS) == 0) return SCE_KERNEL_ERROR_EPERM;
++                if (lock->_word.compare_exchange_weak(word, word - 1)) break;
++            }
++            if (readLocksHeld != 0) --readLocksHeld;
++            if ((word & READERS) == 1) lock->_changed.NotifyAll();
++            return SCE_OK;
++        }
++        if (lock->_word.compare_exchange_weak(word, word - 1)) break;
++    }
++    if (readLocksHeld != 0) --readLocksHeld;
+     return SCE_OK;
+ }
+ 
+diff --git a/core/libs/prx/libkernel/SyncOnAddress/src/SyncOnAddress.cpp b/core/libs/prx/libkernel/SyncOnAddress/src/SyncOnAddress.cpp
+index c6c5fe1..3f86917 100644
+--- a/core/libs/prx/libkernel/SyncOnAddress/src/SyncOnAddress.cpp
++++ b/core/libs/prx/libkernel/SyncOnAddress/src/SyncOnAddress.cpp
+@@ -31,6 +31,8 @@
+  */
+ #include "prx/libkernel/include/Api.hpp"
+ #include "prx/libc/include/Api.hpp"
++#include <cstdlib>
++#include <cstdio>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -301,7 +303,19 @@ int WaitOnAddress(TValue* address, TValue expected, KernelUseconds* timeout, con
+     }
+     if (timeout != nullptr) {
+         const std::uint64_t now = TimedWait::NowNanos();
+-        *timeout = woken && *deadline > now ? static_cast<KernelUseconds>((*deadline - now) / 1000) : 0;
++        const KernelUseconds remaining = woken && *deadline > now ? static_cast<KernelUseconds>((*deadline - now) / 1000) : 0;
++        static const bool trace = std::getenv("APS5_SYNC_TRACE") != nullptr;
++        if (trace) {
++            static std::atomic<unsigned> shown{0};
++            const auto here = reinterpret_cast<std::uintptr_t>(&now);
++            const auto there = reinterpret_cast<std::uintptr_t>(timeout);
++            const auto distance = here > there ? here - there : there - here;
++            if (distance > (std::uintptr_t{64} << 20) && shown.fetch_add(1) < 400) std::fprintf(stderr, "[sync-trace] timeout at %p is not on the waiting thread's stack (%p): %u bytes, value %llu, waited on %p, caller %p\n", static_cast<void*>(timeout), static_cast<const void*>(&now), static_cast<unsigned>(sizeof(KernelUseconds)), static_cast<unsigned long long>(remaining), static_cast<void*>(address), caller);
++            static std::atomic<unsigned long long> calls{0};
++            const auto count = calls.fetch_add(1) + 1;
++            if ((count & (count - 1)) == 0) std::fprintf(stderr, "[sync-trace] %llu waits with a timeout so far, %u of them with the timeout outside the stack\n", count, shown.load());
++        }
++        *timeout = remaining;
+     }
+     return woken ? SYNC_ON_ADDRESS_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+ }
