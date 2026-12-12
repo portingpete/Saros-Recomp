@@ -372,6 +372,7 @@ with mounted_archive(*map(Path, sys.argv[2:])):
             self.assertTrue((app / pak).samefile(game / pak))
             self.assertEqual(json.loads((app / play.PROJECT).read_bytes()), {"FileVersion": 3})
             self.assertFalse((game / play.PROJECT).exists())
+            self.assertTrue((app / play.MOVIES).is_dir())
             self.assertIn("-ResX=1280 -ResY=720", (app / play.COMMAND_LINE).read_text())
             (game / play.PROJECT).write_text('{"FileVersion": 3, "Description": "original"}')
             (game / play.COMMAND_LINE).write_text("-ResX=740 -ResY=480 -Sound")
