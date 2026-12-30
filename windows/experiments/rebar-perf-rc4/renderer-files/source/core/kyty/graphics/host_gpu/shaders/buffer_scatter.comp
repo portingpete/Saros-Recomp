@@ -1,0 +1,121 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+struct Job {
+	uint64_t source;
+	uint64_t destination;
+	uint     size;
+	uint     pad0;
+	uint64_t pad1;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Jobs {
+	Job jobs[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32x4 {
+	uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 {
+	uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+	uint64_t jobs;
+	uint     job_count;
+	uint     pad;
+} pc;
+
+void main() {
+	if (gl_WorkGroupID.x >= pc.job_count) {
+		return;
+	}
+	const Job job = Jobs(pc.jobs).jobs[gl_WorkGroupID.x];
+	const uint tid = gl_LocalInvocationID.x;
+	const uint wg  = gl_WorkGroupSize.x;
+
+	// Fast path: 16-byte aligned source, destination, and size — 4x unrolled uvec4 for PCIe MLP
+	if (((job.source | job.destination | uint64_t(job.size)) & 15ul) == 0ul) {
+		U32x4 source      = U32x4(job.source);
+		U32x4 destination = U32x4(job.destination);
+		const uint n = job.size >> 4u;
+		uint i = tid;
+		const uint stride4 = wg * 4u;
+		for (; i + wg * 3u < n; i += stride4) {
+			uvec4 v0 = source.v[i];
+			uvec4 v1 = source.v[i + wg];
+			uvec4 v2 = source.v[i + wg * 2u];
+			uvec4 v3 = source.v[i + wg * 3u];
+			destination.v[i]            = v0;
+			destination.v[i + wg]       = v1;
+			destination.v[i + wg * 2u]  = v2;
+			destination.v[i + wg * 3u]  = v3;
+		}
+		for (; i < n; i += wg) {
+			destination.v[i] = source.v[i];
+		}
+		return;
+	}
+
+	// Same alignment mod 16: peel unaligned head/tail dwords and use 4x unrolled uvec4 for the middle
+	if (((job.source ^ job.destination) & 15ul) == 0ul && job.size >= 32u) {
+		const uint head_bytes = uint((16ul - (job.source & 15ul)) & 15ul);
+		const uint head_dwords = head_bytes >> 2u;
+		if (tid < head_dwords) {
+			U32 src_head = U32(job.source);
+			U32 dst_head = U32(job.destination);
+			dst_head.v[tid] = src_head.v[tid];
+		}
+		const uint rem_bytes = job.size - head_bytes;
+		const uint vec_count = rem_bytes >> 4u;
+		const uint64_t aligned_src = job.source + uint64_t(head_bytes);
+		const uint64_t aligned_dst = job.destination + uint64_t(head_bytes);
+		U32x4 source      = U32x4(aligned_src);
+		U32x4 destination = U32x4(aligned_dst);
+		uint i = tid;
+		const uint stride4 = wg * 4u;
+		for (; i + wg * 3u < vec_count; i += stride4) {
+			uvec4 v0 = source.v[i];
+			uvec4 v1 = source.v[i + wg];
+			uvec4 v2 = source.v[i + wg * 2u];
+			uvec4 v3 = source.v[i + wg * 3u];
+			destination.v[i]            = v0;
+			destination.v[i + wg]       = v1;
+			destination.v[i + wg * 2u]  = v2;
+			destination.v[i + wg * 3u]  = v3;
+		}
+		for (; i < vec_count; i += wg) {
+			destination.v[i] = source.v[i];
+		}
+		const uint tail_off = head_bytes + (vec_count << 4u);
+		const uint tail_dwords = (job.size - tail_off) >> 2u;
+		if (tid < tail_dwords) {
+			U32 src_tail = U32(job.source + uint64_t(tail_off));
+			U32 dst_tail = U32(job.destination + uint64_t(tail_off));
+			dst_tail.v[tid] = src_tail.v[tid];
+		}
+		return;
+	}
+
+	// Fallback: mismatched 4-byte alignment — 4x unrolled scalar uint for PCIe MLP
+	U32 source      = U32(job.source);
+	U32 destination = U32(job.destination);
+	const uint n = job.size >> 2u;
+	uint i = tid;
+	const uint stride4 = wg * 4u;
+	for (; i + wg * 3u < n; i += stride4) {
+		uint v0 = source.v[i];
+		uint v1 = source.v[i + wg];
+		uint v2 = source.v[i + wg * 2u];
+		uint v3 = source.v[i + wg * 3u];
+		destination.v[i]            = v0;
+		destination.v[i + wg]       = v1;
+		destination.v[i + wg * 2u]  = v2;
+		destination.v[i + wg * 3u]  = v3;
+	}
+	for (; i < n; i += wg) {
+		destination.v[i] = source.v[i];
+	}
+}
