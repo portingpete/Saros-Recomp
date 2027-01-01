@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SAROS — PC Launcher</title>
+<style>
+  :root {
+    --bg-0: #080a0e;
+    --bg-1: #0e1118;
+    --bg-2: #151923;
+    --bg-3: #1c2230;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-hi: rgba(245, 130, 32, 0.45);
+    --accent: #f58220;
+    --accent-hi: #ffb347;
+    --accent-dim: rgba(245, 130, 32, 0.14);
+    --text-0: #f2f4f8;
+    --text-1: #a4aebf;
+    --text-2: #687387;
+    --ok: #38d39f;
+    --warn: #ffb347;
+    --err: #ff5c6c;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    height: 100%; width: 100%; overflow: hidden;
+    background: var(--bg-0); color: var(--text-0);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px; line-height: 1.4;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 204px 1fr 292px;
+    height: 100vh; width: 100vw;
+    background:
+      radial-gradient(650px 320px at 50% -80px, rgba(245, 130, 32, 0.12), transparent 70%),
+      linear-gradient(180deg, #0a0c11 0%, #07090d 100%);
+  }
+
+  /* Left Navigation Rail */
+  .sidebar {
+    background: rgba(11, 14, 20, 0.92);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    padding: 18px 12px 14px;
+    gap: 6px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 11px;
+    padding: 4px 8px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .eclipse-icon {
+    width: 34px; height: 34px; flex-shrink: 0;
+    filter: drop-shadow(0 0 10px rgba(245, 130, 32, 0.55));
+  }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: 0.16em; color: var(--text-0); }
+  .brand-sub { font-size: 10px; letter-spacing: 0.12em; color: var(--accent-hi); text-transform: uppercase; opacity: 0.9; }
+
+  .nav-btn {
+    display: flex; align-items: center; gap: 10px;
+    width: 100%; padding: 10px 12px;
+    border: 1px solid transparent; border-radius: 8px;
+    background: transparent; color: var(--text-1);
+    font-size: 13px; font-weight: 500; cursor: pointer;
+    text-align: left; transition: all 0.15s ease;
+  }
+  .nav-btn:hover { background: rgba(255,255,255,0.04); color: var(--text-0); }
+  .nav-btn.active {
+    background: var(--accent-dim);
+    border-color: var(--border-hi);
+    color: var(--text-0);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .nav-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--text-2); transition: all 0.15s ease;
+  }
+  .nav-btn.active .nav-dot { background: var(--accent-hi); box-shadow: 0 0 8px var(--accent); }
+  .sidebar-foot {
+    margin-top: auto; padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .side-action {
+    width: 100%; padding: 8px 10px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg-2);
+    color: var(--text-1); font-size: 12px; cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .side-action:hover { border-color: var(--border-hi); color: var(--text-0); background: var(--bg-3); }
+
+  /* Center Content */
+  .main {
+    display: flex; flex-direction: column;
+    overflow: hidden; padding: 18px 22px;
+  }
+  .hero {
+    position: relative; height: 118px; flex-shrink: 0;
+    border-radius: 12px; overflow: hidden;
+    border: 1px solid var(--border);
+    background: linear-gradient(125deg, #10131c 0%, #171216 55%, #0c0f16 100%);
+    margin-bottom: 16px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px;
+  }
+  .hero-bg { position: absolute; inset: 0; pointer-events: none; }
+  .hero-copy { position: relative; z-index: 2; }
+  .hero-kicker {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.2em;
+    color: var(--accent-hi); text-transform: uppercase; margin-bottom: 4px;
+  }
+  .hero-title { font-size: 24px; font-weight: 700; letter-spacing: 0.08em; }
+  .hero-sub { font-size: 12px; color: var(--text-1); margin-top: 3px; }
+  .hero-badges {
+    position: relative; z-index: 2;
+    display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; max-width: 300px;
+  }
+  .pill {
+    font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+    background: rgba(14, 17, 24, 0.85); border: 1px solid var(--border);
+    color: var(--text-1); letter-spacing: 0.03em;
+  }
+  .pill.accent { border-color: var(--border-hi); color: var(--accent-hi); background: rgba(245, 130, 32, 0.12); }
+  .pill.ok { border-color: rgba(56, 211, 159, 0.45); color: var(--ok); background: rgba(56, 211, 159, 0.1); }
+
+  .scroll {
+    flex: 1; overflow-y: auto; padding-right: 6px;
+  }
+  .scroll::-webkit-scrollbar { width: 6px; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+  .scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+  .scroll::-webkit-scrollbar-thumb:hover { background: rgba(245,130,32,0.45); }
+
+  .tab-pane { display: none; flex-direction: column; gap: 14px; }
+  .tab-pane.active { display: flex; }
+
+  .card {
+    background: var(--bg-1); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 16px;
+  }
+  .card-title {
+    font-size: 11px; font-weight: 700; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--accent-hi);
+    margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label { font-size: 12px; color: var(--text-1); font-weight: 500; }
+  .hint { font-size: 11px; color: var(--text-2); margin-top: 2px; }
+
+  select, input[type="text"] {
+    width: 100%; height: 34px; padding: 0 10px;
+    background: var(--bg-2); color: var(--text-0);
+    border: 1px solid var(--border); border-radius: 7px;
+    font-family: inherit; font-size: 12.5px; outline: none;
+    transition: border-color 0.15s ease;
+  }
+  select:hover, input[type="text"]:hover { border-color: rgba(255,255,255,0.18); }
+  select:focus, input[type="text"]:focus { border-color: var(--accent); }
+  select option { background: #141822; color: var(--text-0); }
+
+  .path-row { display: flex; gap: 7px; }
+  .path-row input { flex: 1; user-select: text; }
+  .btn-sm {
+    height: 34px; padding: 0 12px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg-2);
+    color: var(--text-0); font-size: 12px; font-weight: 500; cursor: pointer;
+    white-space: nowrap; transition: all 0.15s ease;
+  }
+  .btn-sm:hover { border-color: var(--border-hi); background: var(--bg-3); }
+
+  /* Preset Segmented Control */
+  .presets {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px;
+  }
+  .preset-btn {
+    padding: 9px 6px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg-2);
+    color: var(--text-1); font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease; text-align: center;
+  }
+  .preset-btn:hover { border-color: rgba(255,255,255,0.2); color: var(--text-0); }
+  .preset-btn.active {
+    background: linear-gradient(180deg, rgba(245,130,32,0.28), rgba(245,130,32,0.12));
+    border-color: var(--accent); color: var(--accent-hi);
+    box-shadow: 0 0 14px rgba(245,130,32,0.18);
+  }
+
+  /* Toggle Switch Row */
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px;
+    background: var(--bg-2); border: 1px solid var(--border);
+  }
+  .toggle-label { font-size: 12.5px; color: var(--text-0); font-weight: 500; }
+  .toggle-sub { font-size: 11px; color: var(--text-2); }
+  .switch {
+    position: relative; width: 38px; height: 21px; flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; cursor: pointer;
+    background: #252c3b; border-radius: 999px;
+    transition: background 0.18s ease;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 15px; height: 15px;
+    left: 3px; top: 3px; border-radius: 50%; background: #c5cddb;
+    transition: transform 0.18s ease, background 0.18s ease;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(17px); background: #fff; }
+
+  /* Right Telemetry Deck */
+  .deck {
+    background: rgba(11, 14, 20, 0.96);
+    border-left: 1px solid var(--border);
+    padding: 18px 16px 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .deck-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 10px; border-bottom: 1px solid var(--border);
+  }
+  .deck-title { font-size: 11px; font-weight: 700; letter-spacing: 0.15em; text-transform: uppercase; color: var(--text-1); }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+    padding: 3px 9px; border-radius: 999px;
+    background: rgba(56, 211, 159, 0.12); color: var(--ok);
+    border: 1px solid rgba(56, 211, 159, 0.35);
+  }
+  .status-pill.running {
+    background: rgba(245, 130, 32, 0.16); color: var(--accent-hi);
+    border-color: var(--border-hi);
+  }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .stat-card {
+    background: var(--bg-1); border: 1px solid var(--border);
+    border-radius: 9px; padding: 11px 12px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .stat-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; }
+  .stat-k { color: var(--text-2); }
+  .stat-v { color: var(--text-0); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat-v.accent { color: var(--accent-hi); }
+  .stat-v.mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 11px; }
+
+  .fps-big {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+  }
+  .fps-box {
+    background: var(--bg-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px;
+  }
+  .fps-label { font-size: 10px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.1em; }
+  .fps-val { font-size: 20px; font-weight: 700; color: var(--accent-hi); font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+  .play-wrap { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+  .play-btn {
+    width: 100%; height: 50px; border: none; border-radius: 10px;
+    background: linear-gradient(135deg, #f58220 0%, #ff9d3b 55%, #e56a0e 100%);
+    color: #0b0d12; font-size: 15px; font-weight: 800; letter-spacing: 0.16em;
+    text-transform: uppercase; cursor: pointer;
+    box-shadow: 0 6px 24px rgba(245, 130, 32, 0.35);
+    transition: transform 0.12s ease, box-shadow 0.15s ease, filter 0.15s ease;
+  }
+  .play-btn:hover { filter: brightness(1.08); box-shadow: 0 8px 28px rgba(245, 130, 32, 0.5); transform: translateY(-1px); }
+  .play-btn:active { transform: translateY(0); }
+  .play-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  .toast {
+    min-height: 18px; font-size: 11.5px; color: var(--text-1); text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- LEFT NAV -->
+  <aside class="sidebar">
+    <div class="brand">
+      <svg class="eclipse-icon" viewBox="0 0 64 64" fill="none">
+        <circle cx="32" cy="32" r="24" stroke="#f58220" stroke-width="2.5" stroke-opacity="0.35"/>
+        <circle cx="32" cy="32" r="18" fill="#090b10" stroke="#ffb347" stroke-width="3"/>
+        <path d="M16 25 A18 18 0 0 1 48 25" stroke="#fff2d6" stroke-width="2" stroke-linecap="round" opacity="0.9"/>
+      </svg>
+      <div>
+        <div class="brand-title">SAROS</div>
+        <div class="brand-sub">Carcosa PC Edition</div>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-tab="play"><span class="nav-dot"></span>Play &amp; Files</button>
+    <button class="nav-btn" data-tab="display"><span class="nav-dot"></span>Display</button>
+    <button class="nav-btn" data-tab="graphics"><span class="nav-dot"></span>Graphics</button>
+    <button class="nav-btn" data-tab="upscaling"><span class="nav-dot"></span>Upscaling &amp; RT</button>
+    <button class="nav-btn" data-tab="input"><span class="nav-dot"></span>Input</button>
+
+    <div class="sidebar-foot">
+      <button class="side-action" id="btnPrepare">Prepare Files</button>
+      <button class="side-action" id="btnVerify">Verify / Repair</button>
+      <button class="side-action" id="btnControls">Edit Keybinds…</button>
+    </div>
+  </aside>
+
+  <!-- MAIN CONTENT -->
+  <main class="main">
+    <section class="hero">
+      <svg class="hero-bg" viewBox="0 0 700 140" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <radialGradient id="corona" cx="76%" cy="50%" r="42%">
+            <stop offset="0%" stop-color="#ffb347" stop-opacity="0.55"/>
+            <stop offset="32%" stop-color="#f58220" stop-opacity="0.22"/>
+            <stop offset="100%" stop-color="#0b0d12" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <rect width="700" height="140" fill="url(#corona)"/>
+        <circle cx="535" cy="70" r="34" fill="#080a0e" stroke="#ffb347" stroke-width="2" stroke-opacity="0.85"/>
+        <circle cx="535" cy="70" r="50" fill="none" stroke="#f58220" stroke-width="1" stroke-opacity="0.25" stroke-dasharray="4 6"/>
+        <path d="M0 118 L700 118" stroke="rgba(255,255,255,0.05)" stroke-width="1"/>
+      </svg>
+      <div class="hero-copy">
+        <div class="hero-kicker">PS5 Pro Engine · Native Windows Port</div>
+        <div class="hero-title">SAROS</div>
+        <div class="hero-sub">RTX Hardware RT · DLSS 4 + Frame Gen 2× · True 10-bit HDR10</div>
+      </div>
+      <div class="hero-badges" id="heroBadges"></div>
+    </section>
+
+    <div class="scroll">
+      <!-- TAB: PLAY & FILES -->
+      <section class="tab-pane active" id="tab-play">
+        <div class="card">
+          <div class="card-title">Quick Quality Preset</div>
+          <div class="presets" id="presetBarQuick">
+            <button class="preset-btn" data-preset="low">Low</button>
+            <button class="preset-btn" data-preset="medium">Medium</button>
+            <button class="preset-btn" data-preset="high">High</button>
+            <button class="preset-btn" data-preset="epic">Epic</button>
+            <button class="preset-btn" data-preset="custom">Custom</button>
+          </div>
+          <div class="hint" style="margin-top:8px;">Epic matches full retail PS5 Pro visuals (all scalability groups Epic, Hardware RT Reflections On, DLSS 4 Preset K Quality + FG 2×).</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Game Installation &amp; Saves</div>
+          <div class="grid-2">
+            <div class="field full">
+              <label>Game folder or archive (.zar / decrypted dump)</label>
+              <div class="path-row">
+                <input type="text" id="gamePath" placeholder="Select Saros game folder or archive…">
+                <button class="btn-sm" id="btnBrowseGameFolder">Folder…</button>
+                <button class="btn-sm" id="btnBrowseGameFile">File…</button>
+              </div>
+            </div>
+            <div class="field full">
+              <label>Installation and saves folder (blank = default Saros Windows)</label>
+              <div class="path-row">
+                <input type="text" id="workspacePath" placeholder="Default (Saros Windows)">
+                <button class="btn-sm" id="btnBrowseWorkspace">Browse…</button>
+              </div>
+            </div>
+            <div class="field">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">Link game files across drives</div>
+                  <div class="toggle-sub">Avoid duplicating game data</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="inPlace"><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="field">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">Skip opening logos</div>
+                  <div class="toggle-sub">Jump straight to title screen</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="skipIntro"><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: DISPLAY -->
+      <section class="tab-pane" id="tab-display">
+        <div class="card">
+          <div class="card-title">Output &amp; Sync</div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Resolution</label>
+              <select id="resolution"></select>
+            </div>
+            <div class="field">
+              <label>Display mode</label>
+              <select id="displayMode">
+                <option value="exclusive">Exclusive Fullscreen</option>
+                <option value="borderless">Borderless Windowed</option>
+                <option value="windowed">Windowed</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Exclusive refresh rate</label>
+              <select id="refreshRate"></select>
+            </div>
+            <div class="field">
+              <label>Frame-rate cap</label>
+              <select id="frameLimit"></select>
+            </div>
+            <div class="field">
+              <label>Native HDR10 output</label>
+              <select id="hdrMode">
+                <option value="auto">Auto (True 10-bit HDR10 PQ)</option>
+                <option value="sdr">Force SDR</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Language</label>
+              <select id="language"></select>
+            </div>
+            <div class="field">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">Vertical Sync (V-Sync)</div>
+                  <div class="toggle-sub">Off recommended with G-Sync / FG</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="vsync"><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="field">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">G-Sync / VRR Mode</div>
+                  <div class="toggle-sub">Unpaced Vulkan flips + Reflex sync</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="gsync"><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: GRAPHICS -->
+      <section class="tab-pane" id="tab-graphics">
+        <div class="card">
+          <div class="card-title">Quality Preset</div>
+          <div class="presets" id="presetBarGfx">
+            <button class="preset-btn" data-preset="low">Low</button>
+            <button class="preset-btn" data-preset="medium">Medium</button>
+            <button class="preset-btn" data-preset="high">High</button>
+            <button class="preset-btn" data-preset="epic">Epic</button>
+            <button class="preset-btn" data-preset="custom">Custom</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Core Rendering Quality</div>
+          <div class="grid-2">
+            <div class="field"><label>Shadows</label><select id="shadows" class="gfx-watch"></select></div>
+            <div class="field"><label>Global Illumination (Lumen)</label><select id="gi" class="gfx-watch"></select></div>
+            <div class="field"><label>Reflections</label><select id="reflections" class="gfx-watch"></select></div>
+            <div class="field"><label>Effects &amp; Volumetrics</label><select id="effects" class="gfx-watch"></select></div>
+            <div class="field"><label>Texture Filtering</label><select id="textureFilter"></select></div>
+            <div class="field"><label>Anisotropic Filtering</label><select id="anisotropic"></select></div>
+            <div class="field"><label>Anti-Aliasing (Base) <span id="aaNote" style="color:var(--accent);font-weight:500;margin-left:6px;"></span></label><select id="antiAliasing"></select></div>
+            <div class="field"><label>Ambient Occlusion</label><select id="ambientOcclusion"></select></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Camera &amp; Post-Processing</div>
+          <div class="grid-2">
+            <div class="field"><label>Gameplay Field of View</label><select id="fov"></select></div>
+            <div class="field"><label>Camera Shake</label><select id="screenShake"></select></div>
+            <div class="field"><label>Motion Blur</label><select id="motionBlur"></select></div>
+            <div class="field"><label>Bloom</label><select id="bloom"></select></div>
+            <div class="field"><label>Depth of Field</label><select id="depthOfField"></select></div>
+            <div class="field"><label>Film Grain</label><select id="filmGrain"></select></div>
+            <div class="field"><label>Chromatic Aberration</label><select id="chromaticAberration"></select></div>
+            <div class="field"><label>Vignette</label><select id="vignette"></select></div>
+            <div class="field"><label>Lens Flare</label><select id="lensFlare"></select></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: UPSCALING & RT -->
+      <section class="tab-pane" id="tab-upscaling">
+        <div class="card">
+          <div class="card-title">NVIDIA DLSS &amp; Frame Generation</div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Upscaler</label>
+              <select id="upscaler" class="gfx-watch">
+                <option value="dlss">NVIDIA DLSS 4</option>
+                <option value="native">Native / Linear (No DLSS — AMD / Intel)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>DLSS Quality Mode (Dynamic Res Always Off)</label>
+              <select id="dlssMode" class="gfx-watch">
+                <option value="dlaa">DLAA (100%)</option>
+                <option value="quality">Quality (66.7%)</option>
+                <option value="balanced">Balanced (58%)</option>
+                <option value="performance">Performance (50%)</option>
+                <option value="ultra_perf">Ultra Performance (33.3%)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>DLSS Model Preset (Letter)</label>
+              <select id="dlssPreset"></select>
+            </div>
+            <div class="field">
+              <label>DLSS Frame Generation</label>
+              <select id="frameGen" class="gfx-watch">
+                <option value="on">2× Frame Generation (with Reflex Boost)</option>
+                <option value="3x">3× Multi-Frame Gen (RTX 50-series + Reflex)</option>
+                <option value="4x">4× Multi-Frame Gen (RTX 50-series + Reflex)</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+          </div>
+          <div class="hint" style="margin-top:10px;">Preset K (DLSS 4 Transformer) is verified pink-free with full RT reflections and HDR10. Changing DLSS Mode automatically recalculates Nanite LOD bias.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Hardware Ray Tracing</div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Hardware Ray-Traced Reflections</div>
+              <div class="toggle-sub">Retail PS5 Pro RT reflections via RTX BVH8 + NaN-sanitized RayQuery</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="rtReflections" class="gfx-watch"><span class="slider"></span></label>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: INPUT -->
+      <section class="tab-pane" id="tab-input">
+        <div class="card">
+          <div class="card-title">Controls &amp; Mouse Input</div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Active Input Device</label>
+              <select id="aimDevice">
+                <option value="mouse">Mouse &amp; Keyboard</option>
+                <option value="controller">Controller (DualSense / Xbox)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Mouse Aiming Mode</label>
+              <select id="mouseLook">
+                <option value="default">Direct Camera Input</option>
+                <option value="stick">Virtual Right Stick</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Mouse Sensitivity</label>
+              <select id="mouseSensitivity"></select>
+            </div>
+            <div class="field">
+              <label>On-Screen Button Prompts</label>
+              <select id="prompts">
+                <option value="default">Automatic</option>
+                <option value="keyboard">Keyboard &amp; Mouse</option>
+                <option value="controller">PlayStation Controller</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:12px;">
+            <button class="btn-sm" id="btnControlsTab">Open Keybinds Editor…</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- RIGHT TACTICAL TELEMETRY DECK -->
+  <aside class="deck">
+    <div class="deck-head">
+      <div class="deck-title">Tactical Telemetry</div>
+      <span class="status-pill" id="statusPill"><span class="status-dot"></span><span id="statusText">READY</span></span>
+    </div>
+
+    <div class="fps-big">
+      <div class="fps-box">
+        <div class="fps-label">Last Output FPS</div>
+        <div class="fps-val" id="telOutFps">—</div>
+      </div>
+      <div class="fps-box">
+        <div class="fps-label">Base FPS</div>
+        <div class="fps-val" id="telBaseFps">—</div>
+      </div>
+    </div>
+
+    <div class="stat-card">
+      <div class="card-title" style="margin-bottom:4px;">Active Render Stack</div>
+      <div class="stat-row"><span class="stat-k">Internal → Output</span><span class="stat-v accent" id="stackRes">—</span></div>
+      <div class="stat-row"><span class="stat-k">Quality Preset</span><span class="stat-v" id="stackPreset">—</span></div>
+      <div class="stat-row"><span class="stat-k">Upscaling</span><span class="stat-v" id="stackDlss">—</span></div>
+      <div class="stat-row"><span class="stat-k">Frame Gen</span><span class="stat-v" id="stackFg">—</span></div>
+      <div class="stat-row"><span class="stat-k">RT Reflections</span><span class="stat-v" id="stackRt">—</span></div>
+      <div class="stat-row"><span class="stat-k">HDR Output</span><span class="stat-v" id="stackHdr">—</span></div>
+      <div class="stat-row"><span class="stat-k">Sync / Cap</span><span class="stat-v" id="stackSync">—</span></div>
+    </div>
+
+    <div class="stat-card">
+      <div class="card-title" style="margin-bottom:4px;">Renderer Build</div>
+      <div class="stat-row"><span class="stat-k">kyty_gpu.prx</span><span class="stat-v mono" id="buildHash">—</span></div>
+      <div class="stat-row"><span class="stat-k">Built</span><span class="stat-v mono" id="buildTime">—</span></div>
+      <div class="stat-row"><span class="stat-k">Readback Stalls</span><span class="stat-v mono" id="telReadback">—</span></div>
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-label">Frame Census Log</div>
+        <div class="toggle-sub">Detailed ms breakdown in log</div>
+      </div>
+      <label class="switch"><input type="checkbox" id="frameCensus"><span class="slider"></span></label>
+    </div>
+
+    <div class="play-wrap">
+      <button class="play-btn" id="btnPlay">PLAY SAROS</button>
+      <div class="toast" id="toast">Changes auto-save on Play.</div>
+    </div>
+  </aside>
+</div>
+
+<script>
+const PRESET_MAP = {
+  low:    { shadows: "0", gi: "0", reflections: "0", effects: "0", rt_reflections: false, upscaler: "dlss", dlss_mode: "performance", frame_gen: "on" },
+  medium: { shadows: "1", gi: "1", reflections: "1", effects: "1", rt_reflections: false, upscaler: "dlss", dlss_mode: "balanced",    frame_gen: "on" },
+  high:   { shadows: "2", gi: "2", reflections: "2", effects: "2", rt_reflections: true,  upscaler: "dlss", dlss_mode: "quality",     frame_gen: "on" },
+  epic:   { shadows: "3", gi: "3", reflections: "3", effects: "3", rt_reflections: true,  upscaler: "dlss", dlss_mode: "quality",     frame_gen: "on" },
+};
+const DLSS_PCT = { dlaa: 100.0, quality: 66.7, balanced: 58.0, performance: 50.0, ultra_perf: 33.3 };
+let META = null;
+let currentPreset = "epic";
+
+const $ = id => document.getElementById(id);
+
+function fillSelect(id, entries, val) {
+  const el = $(id);
+  el.innerHTML = "";
+  for (const [k, label] of entries) {
+    const opt = document.createElement("option");
+    opt.value = k; opt.textContent = label;
+    el.appendChild(opt);
+  }
+  if (val !== undefined && [...el.options].some(o => o.value === val)) el.value = val;
+}
+
+function setPresetUI(p) {
+  currentPreset = p;
+  document.querySelectorAll(".preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === p));
+}
+
+function applyPreset(p) {
+  setPresetUI(p);
+  if (!PRESET_MAP[p]) { updateStack(); return; }
+  const cfg = PRESET_MAP[p];
+  $("shadows").value = cfg.shadows;
+  $("gi").value = cfg.gi;
+  $("reflections").value = cfg.reflections;
+  $("effects").value = cfg.effects;
+  $("rtReflections").checked = cfg.rt_reflections;
+  $("upscaler").value = cfg.upscaler;
+  $("dlssMode").value = cfg.dlss_mode;
+  $("frameGen").value = cfg.frame_gen;
+  updateStack();
+}
+
+function getOutputRes() {
+  const key = $("resolution").value;
+  if (key === "desktop" && META) return META.desktop_size;
+  if (META && META.res_sizes[key]) return META.res_sizes[key];
+  return [2560, 1440];
+}
+
+function updateStack() {
+  const [ow, oh] = getOutputRes();
+  const up = $("upscaler").value;
+  const isDlss = up === "dlss";
+
+  // Prevent double-AA when DLSS is active; disable NVIDIA-only controls when Native/AMD/Intel is selected
+  $("antiAliasing").disabled = isDlss;
+  $("antiAliasing").style.opacity = isDlss ? "0.45" : "1";
+  $("aaNote").textContent = isDlss ? "(Handled by DLSS 4 — no double-AA)" : "";
+  $("dlssMode").disabled = !isDlss;
+  $("dlssMode").style.opacity = isDlss ? "1" : "0.45";
+  $("dlssPreset").disabled = !isDlss;
+  $("dlssPreset").style.opacity = isDlss ? "1" : "0.45";
+  $("frameGen").disabled = !isDlss;
+  $("frameGen").style.opacity = isDlss ? "1" : "0.45";
+  if (!isDlss) $("frameGen").value = "off";
+
+  const dm = $("dlssMode").value;
+  const pct = !isDlss ? 100.0 : (DLSS_PCT[dm] || 66.7);
+  const iw = Math.round(ow * pct / 100.0);
+  const ih = Math.round(oh * pct / 100.0);
+  $("stackRes").textContent = `${iw}×${ih} → ${ow}×${oh}`;
+  $("stackPreset").textContent = currentPreset.toUpperCase();
+  const presetLetter = $("dlssPreset").value;
+  $("stackDlss").textContent = !isDlss ? "Native / Linear (100%)" : `DLSS ${presetLetter} · ${dm.replace("_"," ")}`;
+  const fgVal = $("frameGen").value;
+  const fgMult = fgVal === "4x" ? "4×" : (fgVal === "3x" ? "3×" : "2×");
+  $("stackFg").textContent = (isDlss && fgVal !== "off") ? `${fgMult} + Reflex` : "Off";
+  $("stackRt").textContent = $("rtReflections").checked ? "Hardware RT ON" : "SSR Only";
+  $("stackHdr").textContent = $("hdrMode").value === "auto" ? "Native HDR10 PQ" : "Force SDR";
+  const cap = $("frameLimit").value === "0" ? "Uncapped" : ($("frameLimit").value === "default" ? "Default" : $("frameLimit").value + " FPS");
+  $("stackSync").textContent = ($("gsync").checked ? "G-Sync" : ($("vsync").checked ? "V-Sync" : "Free")) + " · " + cap;
+
+  const badges = [];
+  if ($("hdrMode").value === "auto") badges.push(`<span class="pill accent">HDR10 PQ</span>`);
+  if (isDlss) badges.push(`<span class="pill accent">DLSS ${presetLetter} · ${pct}%</span>`);
+  if (isDlss && fgVal !== "off") badges.push(`<span class="pill ok">FG ${fgMult}</span>`);
+  if ($("rtReflections").checked) badges.push(`<span class="pill accent">RT Reflections</span>`);
+  badges.push(`<span class="pill">${currentPreset.toUpperCase()}</span>`);
+  $("heroBadges").innerHTML = badges.join("");
+}
+
+function collectState() {
+  return {
+    game: $("gamePath").value.trim(),
+    workspace: $("workspacePath").value.trim(),
+    in_place: $("inPlace").checked,
+    display_ini: {
+      profile: "performance",
+      preset: $("resolution").value,
+      mode: $("displayMode").value,
+      aim: $("aimDevice").value,
+    },
+    settings: {
+      display: {
+        vsync: $("vsync").checked ? "on" : "off",
+        gsync: $("gsync").checked ? "on" : "off",
+        frame_limit: $("frameLimit").value,
+        refresh_rate: $("refreshRate").value,
+        language: $("language").value,
+        skip_intro: $("skipIntro").checked ? "on" : "off",
+        hdr: $("hdrMode").value,
+      },
+      graphics: {
+        preset: currentPreset,
+        fov: $("fov").value,
+        screen_shake: $("screenShake").value,
+        texture_filter: $("textureFilter").value,
+        anti_aliasing: $("antiAliasing").value,
+        shadows: $("shadows").value,
+        gi: $("gi").value,
+        reflections: $("reflections").value,
+        effects: $("effects").value,
+        rt_reflections: $("rtReflections").checked ? "on" : "off",
+        ambient_occlusion: $("ambientOcclusion").value,
+        anisotropic: $("anisotropic").value,
+        motion_blur: $("motionBlur").value,
+        bloom: $("bloom").value,
+        depth_of_field: $("depthOfField").value,
+        film_grain: $("filmGrain").value,
+        chromatic_aberration: $("chromaticAberration").value,
+        vignette: $("vignette").value,
+        lens_flare: $("lensFlare").value,
+      },
+      upscaling: {
+        upscaler: $("upscaler").value,
+        dlss_mode: $("dlssMode").value,
+        dlss_preset: $("dlssPreset").value,
+        frame_gen: $("frameGen").value,
+      },
+      input: {
+        mouse_look: $("mouseLook").value,
+        prompts: $("prompts").value,
+        mouse_sensitivity: $("mouseSensitivity").value,
+      },
+      debug: {
+        frame_census: $("frameCensus").checked ? "on" : "off",
+      },
+    },
+  };
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body !== undefined ? {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  } : undefined);
+  return await res.json();
+}
+
+function setToast(msg) { $("toast").textContent = msg; }
+
+async function loadAll() {
+  const data = await api("/api/state");
+  META = data.meta;
+  const s = data.settings;
+  const d = data.display_ini;
+
+  $("gamePath").value = data.game || "";
+  $("workspacePath").value = data.workspace || "";
+  $("inPlace").checked = !!data.in_place;
+
+  fillSelect("resolution", META.resolutions, d.preset || "desktop");
+  $("displayMode").value = d.mode || "exclusive";
+  $("aimDevice").value = d.aim || "mouse";
+
+  fillSelect("refreshRate", META.choices["display.refresh_rate"], s.display.refresh_rate);
+  fillSelect("frameLimit", META.choices["display.frame_limit"], s.display.frame_limit);
+  fillSelect("language", META.choices["display.language"], s.display.language);
+  $("vsync").checked = s.display.vsync === "on";
+  $("gsync").checked = s.display.gsync !== "off";
+  $("skipIntro").checked = s.display.skip_intro !== "off";
+  $("hdrMode").value = s.display.hdr || "auto";
+
+  fillSelect("shadows", META.choices["graphics.shadows"], s.graphics.shadows);
+  fillSelect("gi", META.choices["graphics.gi"], s.graphics.gi);
+  fillSelect("reflections", META.choices["graphics.reflections"], s.graphics.reflections);
+  fillSelect("effects", META.choices["graphics.effects"], s.graphics.effects);
+  fillSelect("textureFilter", META.choices["graphics.texture_filter"], s.graphics.texture_filter);
+  fillSelect("anisotropic", META.choices["graphics.anisotropic"], s.graphics.anisotropic);
+  fillSelect("antiAliasing", META.choices["graphics.anti_aliasing"], s.graphics.anti_aliasing);
+  fillSelect("ambientOcclusion", META.choices["graphics.ambient_occlusion"], s.graphics.ambient_occlusion);
+  fillSelect("fov", META.choices["graphics.fov"], s.graphics.fov);
+  fillSelect("screenShake", META.choices["graphics.screen_shake"], s.graphics.screen_shake);
+  fillSelect("motionBlur", META.choices["graphics.motion_blur"], s.graphics.motion_blur);
+  fillSelect("bloom", META.choices["graphics.bloom"], s.graphics.bloom);
+  fillSelect("depthOfField", META.choices["graphics.depth_of_field"], s.graphics.depth_of_field);
+  fillSelect("filmGrain", META.choices["graphics.film_grain"], s.graphics.film_grain);
+  fillSelect("chromaticAberration", META.choices["graphics.chromatic_aberration"], s.graphics.chromatic_aberration);
+  fillSelect("vignette", META.choices["graphics.vignette"], s.graphics.vignette);
+  fillSelect("lensFlare", META.choices["graphics.lens_flare"], s.graphics.lens_flare);
+  $("rtReflections").checked = s.graphics.rt_reflections !== "off";
+
+  $("upscaler").value = s.upscaling.upscaler || "dlss";
+  $("dlssMode").value = s.upscaling.dlss_mode || "quality";
+  fillSelect("dlssPreset", META.choices["upscaling.dlss_preset"], s.upscaling.dlss_preset || "K");
+  $("frameGen").value = s.upscaling.frame_gen || "on";
+
+  $("mouseLook").value = s.input.mouse_look || "default";
+  $("prompts").value = s.input.prompts || "keyboard";
+  fillSelect("mouseSensitivity", META.choices["input.mouse_sensitivity"], s.input.mouse_sensitivity);
+
+  $("frameCensus").checked = s.debug.frame_census === "on";
+  $("buildHash").textContent = META.build_hash || "—";
+  $("buildTime").textContent = META.build_time || "—";
+
+  setPresetUI(s.graphics.preset || "epic");
+  updateStack();
+}
+
+async function pollStatus() {
+  try {
+    const st = await api("/api/status");
+    const pill = $("statusPill");
+    const txt = $("statusText");
+    const playBtn = $("btnPlay");
+    if (st.running) {
+      pill.classList.add("running");
+      txt.textContent = st.action || "RUNNING";
+      playBtn.disabled = true;
+      playBtn.textContent = "SAROS RUNNING…";
+    } else {
+      pill.classList.remove("running");
+      txt.textContent = "READY";
+      playBtn.disabled = false;
+      playBtn.textContent = "PLAY SAROS";
+    }
+    if (st.out_fps !== null) $("telOutFps").textContent = st.out_fps.toFixed(1);
+    if (st.base_fps !== null) $("telBaseFps").textContent = st.base_fps.toFixed(1);
+    if (st.readback) $("telReadback").textContent = st.readback;
+    if (st.message) setToast(st.message);
+  } catch (e) {}
+}
+
+// Nav switching
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+    btn.classList.add("active");
+    $("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+// Preset buttons
+document.querySelectorAll(".preset-btn").forEach(btn => {
+  btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+});
+
+// Flip to custom when individual watched graphics/upscaling option changes
+document.querySelectorAll(".gfx-watch").forEach(el => {
+  el.addEventListener("change", () => { setPresetUI("custom"); updateStack(); });
+});
+document.querySelectorAll("select, input[type='checkbox']").forEach(el => {
+  el.addEventListener("change", updateStack);
+});
+
+// Browse buttons
+$("btnBrowseGameFolder").addEventListener("click", async () => {
+  const r = await api("/api/browse", { kind: "game_folder", initial: $("gamePath").value });
+  if (r.path) $("gamePath").value = r.path;
+});
+$("btnBrowseGameFile").addEventListener("click", async () => {
+  const r = await api("/api/browse", { kind: "game_file", initial: $("gamePath").value });
+  if (r.path) $("gamePath").value = r.path;
+});
+$("btnBrowseWorkspace").addEventListener("click", async () => {
+  const r = await api("/api/browse", { kind: "workspace", initial: $("workspacePath").value });
+  if (r.path) $("workspacePath").value = r.path;
+});
+
+async function openControls() {
+  const r = await api("/api/controls", collectState());
+  if (r.message) setToast(r.message);
+}
+$("btnControls").addEventListener("click", openControls);
+$("btnControlsTab").addEventListener("click", openControls);
+
+$("btnPrepare").addEventListener("click", async () => {
+  setToast("Preparing files…");
+  const r = await api("/api/launch", { ...collectState(), action: "prepare" });
+  setToast(r.message || "Preparing…");
+});
+$("btnVerify").addEventListener("click", async () => {
+  setToast("Verifying installation…");
+  const r = await api("/api/launch", { ...collectState(), action: "verify" });
+  setToast(r.message || "Verifying…");
+});
+$("btnPlay").addEventListener("click", async () => {
+  setToast("Saving settings & launching Saros…");
+  const r = await api("/api/launch", { ...collectState(), action: "play" });
+  setToast(r.message || "Launched!");
+});
+
+loadAll().then(() => {
+  pollStatus();
+  setInterval(pollStatus, 1500);
+});
+</script>
+</body>
+</html>
